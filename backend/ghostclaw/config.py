@@ -38,6 +38,11 @@ class Settings(BaseSettings):
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-2.5-flash"
 
+    # Generic OpenAI-compatible API (Groq, OpenRouter, LM Studio, vLLM, etc.)
+    openai_compatible_base_url: str = "https://api.groq.com/openai/v1"
+    openai_compatible_api_key: str | None = None
+    openai_compatible_model: str = "llama-3.3-70b-versatile"
+
     # Optional Kairo Voice Service (/home/gurutejhegde/projects/voice)
     kairo_base_url: str = "http://127.0.0.1:8765"
     kairo_enabled: bool = False

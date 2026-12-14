@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=GhostClaw Assistant
+Comment=Local-first Personal Cognitive Agent
+Exec=uv --directory /home/gurutejhegde/projects/ghostclaw run ghostclaw chat
+Terminal=true
+Categories=Utility;Development;
+Keywords=AI;Assistant;Cognitive;Memory;

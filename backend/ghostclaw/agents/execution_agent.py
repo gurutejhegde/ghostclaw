@@ -67,8 +67,11 @@ class ExecutionAgent(BaseAgent):
         approval_id: str,
         *,
         allowed_dirs: list[Path] | None = None,
+        dry_run: bool = False,
     ) -> AgentResult:
         """Execute a previously queued action ONLY if it has been explicitly approved."""
+        from ghostclaw.execution.app_controller import AppController
+
         approvals = await self.memory.store.list_approvals()
         item = next((a for a in approvals if a.id == approval_id), None)
         if item is None:
@@ -76,6 +79,46 @@ class ExecutionAgent(BaseAgent):
         if item.status != ApprovalStatus.APPROVED:
             raise PermissionError(
                 f"Action {approval_id} cannot execute while status is '{item.status.value}'."
+            )
+
+        controller = AppController()
+
+        if item.target_type == "open_app":
+            res = controller.open_app(
+                str(item.payload.get("app_name", "")),
+                args=item.payload.get("args"),
+                dry_run=dry_run,
+            )
+            return AgentResult(
+                agent_name=self.name,
+                response_text=res.message,
+                epistemic_status=EpistemicStatus.CONFIRMED,
+                metadata={"command": res.command, "ok": res.ok},
+            )
+
+        if item.target_type == "open_target":
+            res = controller.open_target(
+                str(item.payload.get("target", "")),
+                allowed_dirs=allowed_dirs,
+                dry_run=dry_run,
+            )
+            return AgentResult(
+                agent_name=self.name,
+                response_text=res.message,
+                epistemic_status=EpistemicStatus.CONFIRMED,
+                metadata={"command": res.command, "ok": res.ok},
+            )
+
+        if item.target_type == "media_control":
+            res = controller.media_control(
+                item.payload["action"],
+                dry_run=dry_run,
+            )
+            return AgentResult(
+                agent_name=self.name,
+                response_text=res.message,
+                epistemic_status=EpistemicStatus.CONFIRMED,
+                metadata={"command": res.command, "ok": res.ok},
             )
 
         if item.target_type == "write_project_note":

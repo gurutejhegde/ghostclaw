@@ -68,6 +68,7 @@ def build_llm_client(settings: Settings) -> LLMClient:
     from ghostclaw.llm.gemini_provider import GeminiFreeLLMClient
     from ghostclaw.llm.mock_provider import MockLLMClient
     from ghostclaw.llm.ollama_provider import OllamaLLMClient
+    from ghostclaw.llm.openai_compatible_provider import OpenAICompatibleLLMClient
 
     if settings.llm_provider == "mock":
         return MockLLMClient()
@@ -84,5 +85,11 @@ def build_llm_client(settings: Settings) -> LLMClient:
         return GeminiFreeLLMClient(
             api_key=settings.gemini_api_key,
             default_model=settings.gemini_model,
+        )
+    if settings.llm_provider == "openai_compatible":
+        return OpenAICompatibleLLMClient(
+            base_url=settings.openai_compatible_base_url,
+            api_key=settings.openai_compatible_api_key,
+            default_model=settings.openai_compatible_model,
         )
     raise LLMProviderError(f"Unsupported llm_provider: {settings.llm_provider}")
