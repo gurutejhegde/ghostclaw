@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "ghostclaw": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/home/gurutejhegde/projects/ghostclaw",
+        "run",
+        "ghostclaw-mcp"
+      ]
+    }
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "prompt",
+            "prompt": "Before finishing, call GhostClaw MCP `report_work_progress` with completed items, unfinished tasks, and next_actions for this repo_path."
+          }
+        ]
+      }
+    ]
+  }
+}

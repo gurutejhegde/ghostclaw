@@ -19,6 +19,7 @@ dependencies = [
 
 [project.scripts]
 ghostclaw = "ghostclaw.cli:main"
+ghostclaw-mcp = "ghostclaw.mcp.server:main"
 
 [dependency-groups]
 dev = [

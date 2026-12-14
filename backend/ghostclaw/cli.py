@@ -17,10 +17,16 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("version", help="Print GhostClaw version")
     sub.add_parser("config", help="Print resolved local configuration")
+    sub.add_parser("mcp", help="Run the GhostClaw MCP server over stdio")
 
     args = parser.parse_args(argv)
     if args.command == "version":
         print(f"ghostclaw {__version__}")
+        return 0
+    if args.command == "mcp":
+        from ghostclaw.mcp.server import main as mcp_main
+
+        mcp_main()
         return 0
     if args.command == "config":
         settings = get_settings()

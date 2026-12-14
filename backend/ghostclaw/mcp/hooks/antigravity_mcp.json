@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "ghostclaw": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/home/gurutejhegde/projects/ghostclaw",
+        "run",
+        "ghostclaw-mcp"
+      ]
+    }
+  }
+}

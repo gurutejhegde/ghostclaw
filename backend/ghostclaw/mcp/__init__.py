@@ -1,0 +1,1 @@
+"""GhostClaw MCP Server package."""

@@ -17,4 +17,15 @@ GhostClaw treats external AI coding agents (**Claude Code**, **Google Antigravit
 - `propose_decision_or_update(project_id, title, rationale, impact)` — Queue a consequential decision or memory update for user approval.
 - `report_work_progress(project_id, completed, unfinished, next_actions)` — Update work-session continuity for context recovery.
 
-Hook templates for Claude Code and Antigravity will be added alongside the MCP server implementation in Phase 5.
+## Running `ghostclaw-mcp`
+
+```bash
+uv run ghostclaw-mcp
+# or
+uv run ghostclaw mcp
+```
+
+## Hook & Client Templates
+
+- **Google Antigravity:** [antigravity_mcp.json](file:///home/gurutejhegde/projects/ghostclaw/backend/ghostclaw/mcp/hooks/antigravity_mcp.json)
+- **Claude Code:** [claude_code_hooks.json](file:///home/gurutejhegde/projects/ghostclaw/backend/ghostclaw/mcp/hooks/claude_code_hooks.json)
