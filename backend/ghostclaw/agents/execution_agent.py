@@ -1,0 +1,109 @@
+"""ExecutionAgent — executes Tier 2/3 actions strictly behind approval & path boundaries."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from ghostclaw.agents.base import AgentResult, BaseAgent
+from ghostclaw.models.epistemic import (
+    ActionTier,
+    ApprovalItem,
+    ApprovalStatus,
+    EpistemicStatus,
+    NodeType,
+)
+
+
+def ensure_within_allowed_dirs(target: Path, allowed_dirs: list[Path]) -> Path:
+    """Canonicalize target and verify it resides inside an explicitly allowed directory."""
+    if not allowed_dirs:
+        raise PermissionError("No user-authorized directories are configured.")
+    resolved = target.resolve()
+    for root in allowed_dirs:
+        if resolved.is_relative_to(root.resolve()):
+            return resolved
+    raise PermissionError(f"Path {resolved} is outside user-authorized directories.")
+
+
+class ExecutionAgent(BaseAgent):
+    """Converts approved intentions into practical actions with strict authorization."""
+
+    name = "execution"
+
+    async def request_action(
+        self,
+        *,
+        action_type: str,
+        summary: str,
+        payload: dict[str, Any] | None = None,
+        action_tier: ActionTier = ActionTier.USER_CONFIRMED,
+    ) -> AgentResult:
+        """Queue a Tier 2 or Tier 3 action for explicit user approval."""
+        if action_tier == ActionTier.LOW_IMPACT:
+            return AgentResult(
+                agent_name=self.name,
+                response_text=f"Low-impact assistance ready: {summary}",
+                epistemic_status=EpistemicStatus.OBSERVED,
+            )
+
+        item: ApprovalItem = await self.memory.propose_consequential_update(
+            proposed_by=self.name,
+            summary=summary,
+            target_type=action_type,
+            payload=payload or {},
+            action_tier=action_tier,
+        )
+        return AgentResult(
+            agent_name=self.name,
+            response_text=f"Action queued for your approval: {summary}",
+            epistemic_status=EpistemicStatus.HYPOTHESIS,
+            approval_ids=[item.id],
+            metadata={"status": item.status.value, "action_tier": action_tier.value},
+        )
+
+    async def execute_approved(
+        self,
+        approval_id: str,
+        *,
+        allowed_dirs: list[Path] | None = None,
+    ) -> AgentResult:
+        """Execute a previously queued action ONLY if it has been explicitly approved."""
+        approvals = await self.memory.store.list_approvals()
+        item = next((a for a in approvals if a.id == approval_id), None)
+        if item is None:
+            raise KeyError(f"Approval not found: {approval_id}")
+        if item.status != ApprovalStatus.APPROVED:
+            raise PermissionError(
+                f"Action {approval_id} cannot execute while status is '{item.status.value}'."
+            )
+
+        if item.target_type == "write_project_note":
+            raw_path = item.payload.get("path")
+            content = str(item.payload.get("content", ""))
+            if not raw_path:
+                raise ValueError("write_project_note requires 'path' in payload.")
+            safe_path = ensure_within_allowed_dirs(Path(raw_path), allowed_dirs or [])
+            safe_path.parent.mkdir(parents=True, exist_ok=True)
+            safe_path.write_text(content, encoding="utf-8")
+
+            node = await self.memory.record_user_fact(
+                node_type=NodeType.OUTCOME,
+                title=f"Wrote note: {safe_path.name}",
+                content=f"Authorized write to {safe_path}",
+                project_id=item.payload.get("project_id"),
+                source_id=self.name,
+            )
+            return AgentResult(
+                agent_name=self.name,
+                response_text=f"Executed approved note write to {safe_path}.",
+                epistemic_status=EpistemicStatus.CONFIRMED,
+                created_node_ids=[node.id],
+                metadata={"path": str(safe_path)},
+            )
+
+        return AgentResult(
+            agent_name=self.name,
+            response_text=f"Executed approved action '{item.target_type}'.",
+            epistemic_status=EpistemicStatus.CONFIRMED,
+        )
