@@ -120,6 +120,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"kairo_enabled={settings.kairo_enabled} ({settings.kairo_base_url})")
         return 0
 
+    if args.command is None:
+        import asyncio
+
+        from ghostclaw.cli_assistant import run_chat_loop
+
+        return asyncio.run(run_chat_loop())
+
     parser.print_help()
     return 0
 

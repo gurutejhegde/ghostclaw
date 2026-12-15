@@ -15,6 +15,8 @@ from ghostclaw.config import Settings, get_settings
 from ghostclaw.llm import build_llm_client
 from ghostclaw.memory.graph_store import IntentionGraphStore
 from ghostclaw.models.epistemic import ActionTier, ApprovalStatus
+from ghostclaw.observation.base import PermissionManager
+from ghostclaw.observation.discovery import LocalResourceDiscovery
 from ghostclaw.voice.kairo_bridge import KairoBridgeError, KairoVoiceBridge
 
 ChatMode = Literal["auto", "onboard", "reason", "recover", "proactive", "chat"]
@@ -23,11 +25,13 @@ ChatMode = Literal["auto", "onboard", "reason", "recover", "proactive", "chat"]
 async def _handle_slash_command(
     line: str,
     *,
+    orchestrator: CentralOrchestrator,
     memory: MemoryAgent,
     execution: ExecutionAgent,
     allowed_dirs: list[Path],
     project_id: str,
     mode: ChatMode,
+    cfg: Settings,
 ) -> tuple[bool, str, ChatMode]:
     """Handle local CLI slash commands. Returns (should_exit, project_id, mode)."""
     parts = line.strip().split(maxsplit=1)
@@ -98,10 +102,60 @@ async def _handle_slash_command(
         print(f"[queued] {queued.response_text} -> run `/approve {queued.approval_ids[0]}`")
         return False, project_id, mode
 
+    if cmd == "/clear":
+        print("\033[2J\033[H", end="")
+        return False, project_id, mode
+
+    if cmd == "/status":
+        ok = await orchestrator.llm.health_check()
+        pending = await memory.store.list_approvals(status=ApprovalStatus.PENDING)
+        print(
+            f"[status] provider={cfg.llm_provider} healthy={ok} "
+            f"project={project_id} mode={mode} pending_approvals={len(pending)}"
+        )
+        return False, project_id, mode
+
+    if cmd == "/discover" and arg:
+        discovery = LocalResourceDiscovery(memory, PermissionManager(memory.store))
+        matches = await discovery.discover_for_topic(arg, limit=8)
+        if not matches:
+            print(f"[discover] No local matches for '{arg}'.")
+        for m in matches:
+            print(f"- [{m.source_type}] {m.title} ({m.location}) — {m.reason}")
+        return False, project_id, mode
+
+    if cmd == "/recover":
+        res = await orchestrator.handle_user_message(
+            "recover", project_id=project_id, mode="recover"
+        )
+        print(f"\nghostclaw [{res.epistemic_status.value}]> {res.reply}")
+        return False, project_id, mode
+
+    if cmd == "/reason" and arg:
+        res = await orchestrator.handle_user_message(arg, project_id=project_id, mode="reason")
+        print(f"\nghostclaw [{res.epistemic_status.value}]> {res.reply}")
+        return False, project_id, mode
+
+    if cmd == "/onboard" and arg:
+        res = await orchestrator.handle_user_message(arg, project_id=project_id, mode="onboard")
+        print(f"\nghostclaw [{res.epistemic_status.value}]> {res.reply}")
+        return False, project_id, mode
+
     print(
-        "Commands: /mode <auto|onboard|reason|recover|proactive|chat>, "
-        "/project <id>, /nodes, /approvals, /approve <id>, "
-        "/open <app|url|path>, /media <play-pause|next|previous|volume-up|volume-down|mute>, /exit"
+        "Commands:\n"
+        "  /status                Show LLM, scope, mode, and pending approvals\n"
+        "  /discover <topic>      Find related local files, workspaces, and tools\n"
+        "  /onboard <goal>        Record confirmed goal + match local resources\n"
+        "  /reason <thought>      Critique a plan or decision\n"
+        "  /recover               Summarize latest work session\n"
+        "  /mode <mode>           Switch mode (auto|onboard|reason|recover|proactive|chat)\n"
+        "  /project <id>          Switch active project scope\n"
+        "  /nodes                 List Intention Graph nodes\n"
+        "  /approvals             List pending approvals\n"
+        "  /approve <id>          Approve & execute a queued item\n"
+        "  /open <app|url|path>   Queue app/URL/file launch\n"
+        "  /media <action>        Queue media/volume control\n"
+        "  /clear | /exit         Clear screen or quit"
     )
     return False, project_id, mode
 
@@ -149,11 +203,13 @@ async def run_chat_loop(
             if line.startswith("/") or line.lower() in {"exit", "quit"}:
                 should_exit, project_id, mode = await _handle_slash_command(
                     line,
+                    orchestrator=orchestrator,
                     memory=memory,
                     execution=orchestrator.execution,
                     allowed_dirs=cfg.allowed_watch_dirs,
                     project_id=project_id,
                     mode=mode,
+                    cfg=cfg,
                 )
                 if should_exit:
                     break

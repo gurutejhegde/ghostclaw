@@ -5,11 +5,13 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from ghostclaw import __version__
@@ -123,15 +125,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def _state(req: Request) -> AppState:
         return req.app.state.gc
 
-    @app.get("/")
-    async def root() -> dict[str, Any]:
-        return {
-            "service": "GhostClaw API",
-            "version": __version__,
-            "docs": "/docs",
-            "health": "/health",
-            "ui_dev_url": "http://127.0.0.1:5173",
-        }
+    dist_dir = Path(__file__).resolve().parents[3] / "frontend" / "dist"
+    if not dist_dir.is_dir():
+        @app.get("/")
+        async def root() -> dict[str, Any]:
+            return {
+                "service": "GhostClaw API",
+                "version": __version__,
+                "docs": "/docs",
+                "health": "/health",
+                "ui_dev_url": "http://127.0.0.1:5173",
+            }
 
     @app.get("/health")
     async def health(req: Request) -> dict[str, Any]:
@@ -311,5 +315,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return Response(content=wav, media_type="audio/wav")
         except KairoBridgeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    if dist_dir.is_dir():
+        app.mount("/", StaticFiles(directory=dist_dir, html=True), name="frontend")
 
     return app

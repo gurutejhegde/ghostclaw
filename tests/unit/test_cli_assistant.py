@@ -21,12 +21,26 @@ def test_cli_chat_interactive_slash_commands(monkeypatch, tmp_path: Path, capsys
     monkeypatch.setenv("GHOSTCLAW_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("GHOSTCLAW_LLM_PROVIDER", "mock")
 
-    inputs = iter(["/project proj_alt", "/mode reason", "/nodes", "/approvals", "/exit"])
+    inputs = iter(
+        [
+            "/status",
+            "/discover python",
+            "/project proj_alt",
+            "/mode reason",
+            "/nodes",
+            "/approvals",
+            "/recover",
+            "/exit",
+        ]
+    )
     monkeypatch.setattr("builtins.input", lambda _: next(inputs))
 
-    code = cli_main(["chat"])
+    # Default `ghostclaw` with no subcommand launches interactive assistant
+    code = cli_main([])
     assert code == 0
     out = capsys.readouterr().out
+    assert "[status] provider=mock healthy=True" in out
+    assert "python3" in out
     assert "[scope] project_id=proj_alt" in out
     assert "[mode] reason" in out
     assert "[graph] No nodes for project 'proj_alt'." in out

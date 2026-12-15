@@ -9,7 +9,9 @@ import type {
   RecoveryResponse,
 } from "./types";
 
-const API_BASE = import.meta.env.VITE_API_BASE ?? "http://127.0.0.1:8420";
+const API_BASE =
+  import.meta.env.VITE_API_BASE ??
+  (window.location.port === "5173" ? "http://127.0.0.1:8420" : "");
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(`${API_BASE}${path}`, {

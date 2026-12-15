@@ -13,6 +13,10 @@ def test_fastapi_full_workflow(tmp_path: Path) -> None:
     app = create_app(cfg)
 
     with TestClient(app) as client:
+        # 0. Root serves built frontend/dist HTML when present
+        root = client.get("/")
+        assert root.status_code == 200
+
         # 1. Health check
         h = client.get("/health")
         assert h.status_code == 200
