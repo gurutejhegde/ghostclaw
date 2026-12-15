@@ -43,6 +43,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     voice_p.add_argument("--audio-file", default=None, help="Optional WAV file instead of mic")
     voice_p.add_argument("--seconds", type=int, default=5, help="Mic recording duration (seconds)")
+    voice_p.add_argument("--loop", action="store_true", help="Keep listening continuously")
 
     args = parser.parse_args(argv)
     if args.command == "version":
@@ -102,6 +103,7 @@ def main(argv: list[str] | None = None) -> int:
                 mode=args.mode,
                 audio_file=Path(args.audio_file) if args.audio_file else None,
                 record_seconds=args.seconds,
+                loop=args.loop,
             )
         )
     if args.command == "mcp":

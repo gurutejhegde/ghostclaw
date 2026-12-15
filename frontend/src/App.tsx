@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Brain, CheckSquare, History, MessageSquare, Shield } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Brain, CheckSquare, History, MessageSquare, Mic, MicOff, Shield, Volume2 } from "lucide-react";
 
 import { api } from "./api";
 import { EpistemicBadge } from "./components/EpistemicBadge";
@@ -33,6 +33,10 @@ export function App() {
   const [input, setInput] = useState("");
   const [messages, setMessages] = useState<ChatEntry[]>([]);
   const [sending, setSending] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [resolvedInline, setResolvedInline] = useState<Record<string, "approved" | "rejected">>({});
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<BlobPart[]>([]);
 
   // Graph state
   const [nodes, setNodes] = useState<GraphNode[]>([]);
@@ -93,9 +97,8 @@ export function App() {
     if (tab === "approvals") void refreshApprovals();
   }, [tab, projectId, epFilter]);
 
-  async function handleSend(e: React.FormEvent) {
-    e.preventDefault();
-    const trimmed = input.trim();
+  async function sendMessage(text: string) {
+    const trimmed = text.trim();
     if (!trimmed || sending) return;
     setError(null);
     setSending(true);
@@ -108,6 +111,65 @@ export function App() {
       setError(err instanceof Error ? err.message : "Chat request failed");
     } finally {
       setSending(false);
+    }
+  }
+
+  async function handleSend(e: React.FormEvent) {
+    e.preventDefault();
+    await sendMessage(input);
+  }
+
+  async function toggleMic() {
+    if (recording && recorderRef.current) {
+      recorderRef.current.stop();
+      setRecording(false);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      chunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunksRef.current.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(chunksRef.current, { type: recorder.mimeType || "audio/webm" });
+        try {
+          const { text } = await api.voiceTranscribe(blob);
+          if (text.trim()) {
+            await sendMessage(text);
+          }
+        } catch (err) {
+          setError(err instanceof Error ? err.message : "Voice transcription failed");
+        }
+      };
+      recorderRef.current = recorder;
+      recorder.start();
+      setRecording(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Microphone access unavailable");
+    }
+  }
+
+  async function handleSpeak(text: string) {
+    try {
+      const wavBlob = await api.voiceSynthesize(text);
+      const url = URL.createObjectURL(wavBlob);
+      const audio = new Audio(url);
+      audio.onended = () => URL.revokeObjectURL(url);
+      await audio.play();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Voice synthesis unavailable");
+    }
+  }
+
+  async function handleInlineApproval(id: string, decision: "approved" | "rejected") {
+    try {
+      await api.resolveApproval(id, decision);
+      setResolvedInline((prev) => ({ ...prev, [id]: decision }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to resolve approval");
     }
   }
 
@@ -232,12 +294,52 @@ export function App() {
                 >
                   <div className="row" style={{ justifyContent: "space-between" }}>
                     <strong>{m.role === "user" ? "You" : "GhostClaw"}</strong>
-                    {m.meta && <EpistemicBadge status={m.meta.epistemic_status} />}
+                    <div className="row">
+                      {m.role === "assistant" && health?.kairo_healthy && (
+                        <button
+                          type="button"
+                          className="btn"
+                          aria-label="Speak reply"
+                          onClick={() => void handleSpeak(m.text)}
+                        >
+                          <Volume2 size={14} aria-hidden="true" />
+                        </button>
+                      )}
+                      {m.meta && <EpistemicBadge status={m.meta.epistemic_status} />}
+                    </div>
                   </div>
                   <p style={{ whiteSpace: "pre-wrap", marginBottom: 0 }}>{m.text}</p>
                   {m.meta && m.meta.clarification_questions.length > 0 && (
                     <div className="muted" style={{ marginTop: "0.5rem" }}>
                       <strong>Clarify:</strong> {m.meta.clarification_questions.join(" | ")}
+                    </div>
+                  )}
+                  {m.meta && m.meta.approval_ids.length > 0 && (
+                    <div className="row" style={{ marginTop: "0.6rem" }}>
+                      {m.meta.approval_ids.map((aid) =>
+                        resolvedInline[aid] ? (
+                          <span key={aid} className="muted">
+                            Action {resolvedInline[aid]} ({aid})
+                          </span>
+                        ) : (
+                          <span key={aid} className="row">
+                            <button
+                              type="button"
+                              className="btn btn--primary"
+                              onClick={() => void handleInlineApproval(aid, "approved")}
+                            >
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={() => void handleInlineApproval(aid, "rejected")}
+                            >
+                              Reject
+                            </button>
+                          </span>
+                        )
+                      )}
                     </div>
                   )}
                 </article>
@@ -257,14 +359,35 @@ export function App() {
                 <option value="recover">Recover Context</option>
                 <option value="proactive">Proactive Check</option>
               </select>
-              <input
+              <textarea
                 aria-label="Message GhostClaw"
                 className="input"
-                style={{ flex: 1, minWidth: "220px" }}
+                rows={2}
+                style={{ flex: 1, minWidth: "220px", resize: "vertical" }}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                placeholder="Share a goal, ask for a critique, or type 'resume'..."
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void sendMessage(input);
+                  }
+                }}
+                placeholder="Share a goal, ask for a critique, or say 'open firefox' (Enter to send, Shift+Enter for newline)..."
               />
+              <button
+                type="button"
+                className={`btn ${recording ? "btn--primary" : ""}`}
+                aria-label={recording ? "Stop voice recording" : "Start voice recording"}
+                title={
+                  health?.kairo_healthy
+                    ? "Push to talk via Kairo"
+                    : "Enable Kairo (127.0.0.1:8765) for voice input"
+                }
+                disabled={!health?.kairo_healthy}
+                onClick={() => void toggleMic()}
+              >
+                {recording ? <MicOff size={16} aria-hidden="true" /> : <Mic size={16} aria-hidden="true" />}
+              </button>
               <button className="btn btn--primary" type="submit" disabled={sending}>
                 {sending ? "Thinking..." : "Send"}
               </button>

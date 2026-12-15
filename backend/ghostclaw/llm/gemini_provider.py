@@ -33,7 +33,7 @@ class GeminiFreeLLMClient:
         model: str | None = None,
         temperature: float = 0.2,
     ) -> LLMResponse:
-        target_model = model or self.default_model
+        target_model = (model or self.default_model).removeprefix("models/")
         payload: dict[str, Any] = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": temperature},
@@ -47,6 +47,11 @@ class GeminiFreeLLMClient:
                 resp = await client.post(url, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
+        except httpx.HTTPStatusError as exc:
+            detail = exc.response.text[:300]
+            raise LLMProviderError(
+                f"Gemini HTTP {exc.response.status_code} for '{target_model}': {detail}"
+            ) from exc
         except httpx.HTTPError as exc:
             raise LLMProviderError(f"Gemini request failed: {exc}") from exc
 

@@ -68,4 +68,27 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ scope_type: scopeType, scope_value: scopeValue }),
     }),
+  voiceTranscribe: async (audioBlob: Blob): Promise<{ text: string }> => {
+    const form = new FormData();
+    form.append("file", audioBlob, "recording.webm");
+    const resp = await fetch(`${API_BASE}/voice/transcribe`, {
+      method: "POST",
+      body: form,
+    });
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `HTTP ${resp.status}`);
+    }
+    return (await resp.json()) as { text: string };
+  },
+  voiceSynthesize: async (text: string): Promise<Blob> => {
+    const resp = await fetch(`${API_BASE}/voice/synthesize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `HTTP ${resp.status}`);
+    }
+    return await resp.blob();
+  },
 };

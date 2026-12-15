@@ -123,6 +123,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def _state(req: Request) -> AppState:
         return req.app.state.gc
 
+    @app.get("/")
+    async def root() -> dict[str, Any]:
+        return {
+            "service": "GhostClaw API",
+            "version": __version__,
+            "docs": "/docs",
+            "health": "/health",
+            "ui_dev_url": "http://127.0.0.1:5173",
+        }
+
     @app.get("/health")
     async def health(req: Request) -> dict[str, Any]:
         st = _state(req)

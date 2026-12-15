@@ -178,9 +178,10 @@ async def run_voice_turn(
     mode: ChatMode = "auto",
     audio_file: Path | None = None,
     record_seconds: int = 5,
+    loop: bool = False,
     settings: Settings | None = None,
 ) -> int:
-    """Run a voice turn via Kairo (transcribe -> orchestrator -> optional TTS playback)."""
+    """Run one or more voice turns via Kairo (transcribe -> orchestrator -> TTS playback)."""
     cfg = settings or get_settings()
     kairo = KairoVoiceBridge(base_url=cfg.kairo_base_url, enabled=cfg.kairo_enabled)
 
@@ -192,58 +193,83 @@ async def run_voice_turn(
         )
         return 1
 
-    audio_bytes: bytes
-    if audio_file is not None:
-        audio_bytes = audio_file.read_bytes()
-    else:
-        arecord = shutil.which("arecord")
-        if not arecord:
-            print("`arecord` not found. Pass --audio-file <path.wav> instead.")
-            return 1
-        with tempfile.TemporaryDirectory() as tmpdir:
-            clip = Path(tmpdir) / "mic.wav"
-            print(f"Listening for {record_seconds}s...")
-            subprocess.run(
-                [arecord, "-f", "S16_LE", "-r", "16000", "-c", "1", "-d", str(record_seconds),
-                 str(clip)],
-                check=True,
-                capture_output=True,
-            )
-            audio_bytes = clip.read_bytes()
-
-    try:
-        transcript = (await kairo.transcribe(audio_bytes)).strip()
-    except KairoBridgeError as exc:
-        print(f"Voice transcription failed: {exc}")
-        return 1
-
-    if not transcript:
-        print("No speech detected.")
-        return 0
-
-    print(f"you (voice)> {transcript}")
-
     store = IntentionGraphStore(cfg.db_path)
     await store.initialize()
     try:
         memory = MemoryAgent(store)
         llm = build_llm_client(cfg)
         orchestrator = CentralOrchestrator(llm=llm, memory=memory)
-        res = await orchestrator.handle_user_message(
-            transcript, project_id=project_id, mode=mode
-        )
-        print(f"ghostclaw [{res.epistemic_status.value}]> {res.reply}")
 
-        player = shutil.which("pw-play") or shutil.which("aplay")
-        if player and res.reply:
-            try:
-                wav = await kairo.synthesize(res.reply)
+        while True:
+            audio_bytes: bytes
+            if audio_file is not None:
+                audio_bytes = audio_file.read_bytes()
+            else:
+                arecord = shutil.which("arecord")
+                if not arecord:
+                    print("`arecord` not found. Pass --audio-file <path.wav> instead.")
+                    return 1
                 with tempfile.TemporaryDirectory() as tmpdir:
-                    out_wav = Path(tmpdir) / "reply.wav"
-                    out_wav.write_bytes(wav)
-                    subprocess.run([player, str(out_wav)], check=False, capture_output=True)
-            except KairoBridgeError:
-                pass
-        return 0
+                    clip = Path(tmpdir) / "mic.wav"
+                    print(f"Listening for {record_seconds}s... (Ctrl+C to stop)")
+                    try:
+                        subprocess.run(
+                            [
+                                arecord,
+                                "-f",
+                                "S16_LE",
+                                "-r",
+                                "16000",
+                                "-c",
+                                "1",
+                                "-d",
+                                str(record_seconds),
+                                str(clip),
+                            ],
+                            check=True,
+                            capture_output=True,
+                        )
+                    except KeyboardInterrupt:
+                        print("\nStopped listening.")
+                        return 0
+                    audio_bytes = clip.read_bytes()
+
+            try:
+                transcript = (await kairo.transcribe(audio_bytes)).strip()
+            except KairoBridgeError as exc:
+                print(f"Voice transcription failed: {exc}")
+                return 1
+
+            if not transcript:
+                print("No speech detected.")
+                if not loop or audio_file is not None:
+                    return 0
+                continue
+
+            print(f"you (voice)> {transcript}")
+            if loop and transcript.lower().strip(".!? ") in {"exit", "quit", "stop listening"}:
+                print("Stopping voice session.")
+                return 0
+
+            res = await orchestrator.handle_user_message(
+                transcript, project_id=project_id, mode=mode
+            )
+            print(f"ghostclaw [{res.epistemic_status.value}]> {res.reply}")
+            if res.approval_ids:
+                print(f"  approve: /approve {res.approval_ids[0]}")
+
+            player = shutil.which("pw-play") or shutil.which("aplay")
+            if player and res.reply:
+                try:
+                    wav = await kairo.synthesize(res.reply)
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        out_wav = Path(tmpdir) / "reply.wav"
+                        out_wav.write_bytes(wav)
+                        subprocess.run([player, str(out_wav)], check=False, capture_output=True)
+                except KairoBridgeError:
+                    pass
+
+            if not loop or audio_file is not None:
+                return 0
     finally:
         await store.close()

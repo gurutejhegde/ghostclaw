@@ -41,3 +41,31 @@ def test_cli_voice_graceful_when_kairo_disabled(monkeypatch, tmp_path: Path, cap
     assert code == 1
     out = capsys.readouterr().out
     assert "Kairo voice service is disabled or offline" in out
+
+
+def test_cli_voice_audio_file_with_mocked_kairo(monkeypatch, tmp_path: Path, capsys) -> None:
+    monkeypatch.setenv("GHOSTCLAW_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("GHOSTCLAW_LLM_PROVIDER", "mock")
+    monkeypatch.setenv("GHOSTCLAW_KAIRO_ENABLED", "true")
+
+    wav_path = tmp_path / "sample.wav"
+    wav_path.write_bytes(b"RIFF....WAVE")
+
+    async def fake_health(self) -> bool:
+        return True
+
+    async def fake_transcribe(self, audio_bytes: bytes, *, filename: str = "audio.wav") -> str:
+        return "open firefox"
+
+    async def fake_synthesize(self, text: str, *, voice: str = "hinglish_warm_female") -> bytes:
+        return b""
+
+    monkeypatch.setattr("ghostclaw.voice.kairo_bridge.KairoVoiceBridge.health_check", fake_health)
+    monkeypatch.setattr("ghostclaw.voice.kairo_bridge.KairoVoiceBridge.transcribe", fake_transcribe)
+    monkeypatch.setattr("ghostclaw.voice.kairo_bridge.KairoVoiceBridge.synthesize", fake_synthesize)
+
+    code = cli_main(["voice", "--audio-file", str(wav_path)])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "you (voice)> open firefox" in out
+    assert "approve: /approve" in out

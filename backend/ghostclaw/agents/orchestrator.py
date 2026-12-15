@@ -163,9 +163,9 @@ class CentralOrchestrator:
                 system="You are GhostClaw, a thoughtful Personal Cognitive Agent.",
             )
             reply_text = resp.text.strip()
-        except LLMProviderError:
+        except LLMProviderError as exc:
             reply_text = (
-                f"LLM is offline. Known confirmed items for this scope: {confirmed or 'none'}."
+                f"LLM error ({exc}). Known confirmed items for this scope: {confirmed or 'none'}."
             )
 
         return OrchestratorResponse(
