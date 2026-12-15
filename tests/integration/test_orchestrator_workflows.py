@@ -67,7 +67,7 @@ async def test_orchestrator_end_to_end_cognitive_cycle(
         mode="onboard",
     )
     assert onboard.epistemic_status == EpistemicStatus.CONFIRMED
-    assert onboard.routed_to == ["intent_discovery"]
+    assert "intent_discovery" in onboard.routed_to
 
     # 2. Ambiguous observation -> Intent Discovery asks instead of assuming
     obs = await orchestrator.handle_observation(

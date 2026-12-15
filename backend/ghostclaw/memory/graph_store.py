@@ -26,12 +26,13 @@ from ghostclaw.models.epistemic import (
 )
 
 
-def _fts_escape(query: str) -> str:
+def _fts_escape(query: str, *, match_any: bool = False) -> str:
     """Turn a free-text query into a safe FTS5 prefix/token expression."""
     tokens = re.findall(r"[A-Za-z0-9_]+", query)
     if not tokens:
         return ""
-    return " ".join(f'"{tok}"*' for tok in tokens)
+    sep = " OR " if match_any else " "
+    return sep.join(f'"{tok}"*' for tok in tokens)
 
 
 class IntentionGraphStore:
@@ -252,9 +253,10 @@ class IntentionGraphStore:
         project_id: str | None = None,
         epistemic_status: EpistemicStatus | None = None,
         limit: int = 20,
+        match_any: bool = False,
     ) -> list[GraphNode]:
         """Search nodes using SQLite FTS5, optionally scoped to a project."""
-        fts_expr = _fts_escape(query)
+        fts_expr = _fts_escape(query, match_any=match_any)
         if not fts_expr:
             return await self.list_nodes(
                 project_id=project_id,

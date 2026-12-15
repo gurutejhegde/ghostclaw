@@ -77,9 +77,14 @@ class CentralOrchestrator:
         selected = self._select_mode(message) if mode == "auto" else mode
 
         if selected == "onboard":
-            return self._from_agent_result(
+            onboard_res = self._from_agent_result(
                 await self.intent_discovery.onboard_step(message, project_id=project_id)
             )
+            local_res = await self.proactive.suggest_local_resources(message, limit=4)
+            if local_res.response_text:
+                onboard_res.reply = f"{onboard_res.reply}\n\n{local_res.response_text}"
+                onboard_res.routed_to.append(self.proactive.name)
+            return onboard_res
         if selected == "reason":
             return self._from_agent_result(
                 await self.reasoning_partner.analyze(message, project_id=project_id)

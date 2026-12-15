@@ -46,6 +46,7 @@ async def test_mcp_lists_all_expected_tools(mcp_env) -> None:
         "submit_observation",
         "propose_decision_or_update",
         "report_work_progress",
+        "precheck_action",
     }
 
 
@@ -142,3 +143,57 @@ async def test_mcp_observation_progress_and_approval_gating(mcp_env) -> None:
     recovered = await memory.recover_context("proj_gc")
     assert recovered is not None
     assert recovered.open_tasks == ["Build FastAPI endpoints"]
+
+
+async def test_mcp_progressive_disclosure_and_precheck(mcp_env) -> None:
+    server, memory = mcp_env
+    await memory.record_user_fact(
+        node_type=NodeType.DECISION,
+        title="Use SQLite WAL mode",
+        content="Keep database local-first in graph_store.py",
+        project_id="proj_gc",
+    )
+    await server.call_tool(
+        "submit_observation",
+        {
+            "project_id": "proj_gc",
+            "kind": "failure",
+            "summary": "Do not use FTS5 unescaped queries on graph_store.py",
+            "evidence": "Failed on colons and dashes before _fts_escape",
+            "agent_name": "claude-code",
+        },
+    )
+
+    # L1 compact mode omits content and latest_session
+    l1 = _extract_tool_json(
+        await server.call_tool(
+            "get_project_context",
+            {"project_id": "proj_gc", "detail_level": "L1"},
+        )
+    )
+    assert l1["detail_level"] == "L1"
+    assert "content" not in l1["confirmed"][0]
+
+    # L3 full mode includes metadata and source
+    l3 = _extract_tool_json(
+        await server.call_tool(
+            "get_project_context",
+            {"project_id": "proj_gc", "detail_level": "L3"},
+        )
+    )
+    assert "source" in l3["confirmed"][0]
+
+    # precheck_action warns about prior failure on graph_store.py
+    check = _extract_tool_json(
+        await server.call_tool(
+            "precheck_action",
+            {
+                "project_id": "proj_gc",
+                "proposed_action": "Modify FTS5 query in graph_store.py",
+                "target_files": ["graph_store.py"],
+            },
+        )
+    )
+    assert check["safe_to_proceed"] is False
+    assert len(check["warnings"]) >= 1
+    assert len(check["relevant_decisions"]) >= 1

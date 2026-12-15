@@ -4,12 +4,39 @@ from __future__ import annotations
 
 from ghostclaw.agents.base import AgentResult, BaseAgent
 from ghostclaw.models.epistemic import EpistemicStatus
+from ghostclaw.observation.base import PermissionManager
+from ghostclaw.observation.discovery import LocalResourceDiscovery
 
 
 class ProactiveIntelligenceAgent(BaseAgent):
     """Evaluates shared context for neglected intentions, open gaps, and next steps."""
 
     name = "proactive_intelligence"
+
+    async def suggest_local_resources(
+        self,
+        topic: str,
+        *,
+        limit: int = 5,
+    ) -> AgentResult:
+        """Identify locally indexed files, permitted workspaces, and tools for a topic."""
+        discovery = LocalResourceDiscovery(self.memory, PermissionManager(self.memory.store))
+        matches = await discovery.discover_for_topic(topic, limit=limit)
+        if not matches:
+            return AgentResult(
+                agent_name=self.name,
+                response_text="",
+                epistemic_status=EpistemicStatus.OBSERVED,
+                metadata={"matches": []},
+            )
+
+        lines = [f"- [{m.source_type}] {m.title} ({m.location}) — {m.reason}" for m in matches]
+        return AgentResult(
+            agent_name=self.name,
+            response_text="Related local resources found:\n" + "\n".join(lines),
+            epistemic_status=EpistemicStatus.HYPOTHESIS,
+            metadata={"matches": [m.model_dump(mode="json") for m in matches]},
+        )
 
     async def evaluate(self, *, project_id: str | None = None) -> AgentResult:
         """Identify useful nudges without redefining user priorities."""

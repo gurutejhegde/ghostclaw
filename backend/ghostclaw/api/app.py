@@ -20,6 +20,7 @@ from ghostclaw.llm import LLMClient, build_llm_client
 from ghostclaw.memory.graph_store import IntentionGraphStore
 from ghostclaw.models.epistemic import ApprovalStatus, EpistemicStatus
 from ghostclaw.observation.base import PermissionManager
+from ghostclaw.observation.discovery import LocalResourceDiscovery
 from ghostclaw.observation.simulated import SimulatedObservationAdapter
 from ghostclaw.voice.kairo_bridge import KairoBridgeError, KairoVoiceBridge
 
@@ -183,6 +184,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "checkpoint": checkpoint.model_dump(mode="json") if checkpoint else None,
             "summary": summary.response_text,
         }
+
+    @app.get("/discover")
+    async def discover_local(
+        req: Request,
+        topic: str = Query(..., min_length=2),
+        limit: int = Query(default=10, ge=1, le=50),
+    ) -> list[dict[str, Any]]:
+        st = _state(req)
+        discovery = LocalResourceDiscovery(st.memory, st.permissions)
+        matches = await discovery.discover_for_topic(topic, limit=limit)
+        return [m.model_dump(mode="json") for m in matches]
 
     @app.get("/approvals")
     async def list_approvals(

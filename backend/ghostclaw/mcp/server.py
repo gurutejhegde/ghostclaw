@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 
@@ -42,42 +42,40 @@ def create_mcp_server(memory: MemoryAgent) -> MCPServer:
     async def get_project_context(
         project_id: str | None = None,
         repo_path: str | None = None,
+        detail_level: Literal["L1", "L2", "L3"] = "L2",
     ) -> dict[str, Any]:
-        """Retrieve project-scoped intentions, decisions, observations, hypotheses, and session."""
+        """Retrieve project-scoped context with L1 (compact), L2 (standard), or L3 (full) detail."""
         scope = resolve_project_scope(project_id=project_id, repo_path=repo_path)
         bundle = await memory.get_project_context(project_id=scope, limit=50)
+
+        def _fmt(n: Any) -> dict[str, Any]:
+            if detail_level == "L1":
+                return {"id": n.id, "type": n.node_type.value, "title": n.title}
+            base: dict[str, Any] = {
+                "id": n.id,
+                "type": n.node_type.value,
+                "title": n.title,
+                "content": n.content,
+            }
+            if detail_level == "L3":
+                base["lifecycle_state"] = n.lifecycle_state.value
+                base["confidence"] = n.confidence
+                base["metadata"] = n.metadata
+                base["source"] = f"{n.provenance.source_type}:{n.provenance.source_id}"
+            return base
+
         return {
             "project_id": scope,
-            "confirmed": [
-                {"id": n.id, "type": n.node_type.value, "title": n.title, "content": n.content}
-                for n in bundle.confirmed
-            ],
-            "observed": [
-                {"id": n.id, "type": n.node_type.value, "title": n.title, "content": n.content}
-                for n in bundle.observed
-            ],
-            "agent_reported": [
-                {
-                    "id": n.id,
-                    "type": n.node_type.value,
-                    "title": n.title,
-                    "content": n.content,
-                    "source": n.provenance.source_id,
-                }
-                for n in bundle.agent_reported
-            ],
-            "hypotheses": [
-                {"id": n.id, "title": n.title, "content": n.content}
-                for n in bundle.hypotheses
-            ],
-            "unknowns": [
-                {"id": n.id, "title": n.title, "content": n.content}
-                for n in bundle.unknowns
-            ],
+            "detail_level": detail_level,
+            "confirmed": [_fmt(n) for n in bundle.confirmed],
+            "observed": [_fmt(n) for n in bundle.observed],
+            "agent_reported": [_fmt(n) for n in bundle.agent_reported],
+            "hypotheses": [_fmt(n) for n in bundle.hypotheses],
+            "unknowns": [_fmt(n) for n in bundle.unknowns],
             "latest_session": (
-                bundle.latest_session.model_dump(mode="json")
-                if bundle.latest_session
-                else None
+                None
+                if detail_level == "L1" or bundle.latest_session is None
+                else bundle.latest_session.model_dump(mode="json")
             ),
         }
 
@@ -205,6 +203,56 @@ def create_mcp_server(memory: MemoryAgent) -> MCPServer:
             "checkpoint_id": saved.id,
             "project_id": scope,
             "epistemic_status": saved.epistemic_status.value,
+        }
+
+    @mcp.tool()
+    async def precheck_action(
+        proposed_action: str,
+        target_files: list[str] | None = None,
+        project_id: str | None = None,
+        repo_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Check proposed coding action against past failures and confirmed project decisions."""
+        scope = resolve_project_scope(project_id=project_id, repo_path=repo_path)
+        query_parts = [proposed_action, *(target_files or [])]
+        matches = await memory.store.search(
+            " ".join(query_parts),
+            project_id=scope,
+            limit=15,
+            match_any=True,
+        )
+
+        warnings: list[dict[str, str]] = []
+        relevant_decisions: list[dict[str, str]] = []
+        for node in matches:
+            kind = str(node.metadata.get("kind", "")).lower()
+            text_blob = f"{node.title} {node.content}".lower()
+            if kind in {"failure", "issue", "gotcha", "warning"} or any(
+                w in text_blob for w in ("failed", "broken", "avoid", "do not", "dead end")
+            ):
+                warnings.append(
+                    {
+                        "id": node.id,
+                        "title": node.title,
+                        "detail": node.content,
+                        "status": node.epistemic_status.value,
+                    }
+                )
+            elif node.node_type == NodeType.DECISION:
+                relevant_decisions.append(
+                    {
+                        "id": node.id,
+                        "title": node.title,
+                        "detail": node.content,
+                        "status": node.epistemic_status.value,
+                    }
+                )
+
+        return {
+            "project_id": scope,
+            "safe_to_proceed": len(warnings) == 0,
+            "warnings": warnings,
+            "relevant_decisions": relevant_decisions,
         }
 
     return mcp
