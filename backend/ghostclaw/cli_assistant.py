@@ -165,6 +165,8 @@ async def run_chat_loop(
             print(f"\nghostclaw [{res.epistemic_status.value}]> {res.reply}")
             if res.clarification_questions:
                 print(f"  clarify: {' | '.join(res.clarification_questions)}")
+            if res.approval_ids:
+                print(f"  approve: /approve {res.approval_ids[0]}")
         return 0
     finally:
         await store.close()

@@ -22,6 +22,7 @@ from ghostclaw.models.epistemic import ApprovalStatus, EpistemicStatus
 from ghostclaw.observation.base import PermissionManager
 from ghostclaw.observation.discovery import LocalResourceDiscovery
 from ghostclaw.observation.simulated import SimulatedObservationAdapter
+from ghostclaw.observation.watcher import WatchdogManager
 from ghostclaw.voice.kairo_bridge import KairoBridgeError, KairoVoiceBridge
 
 
@@ -34,6 +35,7 @@ class AppState:
     llm: LLMClient
     orchestrator: CentralOrchestrator
     kairo: KairoVoiceBridge
+    watcher: WatchdogManager
 
 
 class ChatRequest(BaseModel):
@@ -81,6 +83,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             base_url=cfg.kairo_base_url,
             enabled=cfg.kairo_enabled,
         )
+        watcher = WatchdogManager(permissions=permissions, memory=memory)
+        if cfg.observation_mode == "real":
+            await watcher.start()
         app.state.gc = AppState(
             settings=cfg,
             store=store,
@@ -89,10 +94,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             llm=llm,
             orchestrator=orchestrator,
             kairo=kairo,
+            watcher=watcher,
         )
         try:
             yield
         finally:
+            watcher.stop()
             await store.close()
 
     app = FastAPI(
@@ -127,6 +134,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "kairo_enabled": st.settings.kairo_enabled,
             "kairo_healthy": await st.kairo.health_check(),
             "observation_mode": st.settings.observation_mode,
+            "watcher_active": st.watcher.is_running,
         }
 
     @app.post("/chat", response_model=OrchestratorResponse)

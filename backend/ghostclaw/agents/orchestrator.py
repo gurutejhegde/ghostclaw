@@ -13,8 +13,9 @@ from ghostclaw.agents.memory_agent import MemoryAgent
 from ghostclaw.agents.proactive_agent import ProactiveIntelligenceAgent
 from ghostclaw.agents.reasoning_partner import ReasoningPartnerAgent
 from ghostclaw.agents.work_session_agent import WorkSessionAgent
+from ghostclaw.execution.app_controller import DEFAULT_ALLOWED_APPS
 from ghostclaw.llm.base import LLMClient, LLMProviderError
-from ghostclaw.models.epistemic import EpistemicStatus, NodeType
+from ghostclaw.models.epistemic import ActionTier, EpistemicStatus, NodeType
 
 
 class OrchestratorResponse(BaseModel):
@@ -42,7 +43,39 @@ class CentralOrchestrator:
         self.execution = ExecutionAgent(llm=llm, memory=memory)
 
     @staticmethod
-    def _select_mode(message: str) -> Literal["onboard", "reason", "recover", "proactive", "chat"]:
+    def _parse_action_intent(message: str) -> tuple[str, str, dict[str, object]] | None:
+        """Detect explicit app-launch, URL-open, or media-control requests."""
+        lower = message.strip().lower()
+
+        if any(k in lower for k in ("play-pause", "pause music", "resume music", "play music")):
+            return "media_control", "Toggle media playback", {"action": "play-pause"}
+        if "next track" in lower or "next song" in lower:
+            return "media_control", "Skip to next track", {"action": "next"}
+        if "previous track" in lower or "previous song" in lower:
+            return "media_control", "Go to previous track", {"action": "previous"}
+        if "volume up" in lower or "louder" in lower:
+            return "media_control", "Increase volume", {"action": "volume-up"}
+        if "volume down" in lower or "quieter" in lower:
+            return "media_control", "Decrease volume", {"action": "volume-down"}
+        if any(k in lower for k in ("mute", "unmute")):
+            return "media_control", "Toggle audio mute", {"action": "mute"}
+
+        if lower.startswith(("open ", "launch ", "start ")):
+            target = message.strip().split(maxsplit=1)[1].strip()
+            target_lower = target.lower()
+            if target_lower.startswith(("https://", "http://")):
+                return "open_target", f"Open URL '{target}'", {"target": target}
+            if target_lower in DEFAULT_ALLOWED_APPS:
+                return "open_app", f"Launch '{target_lower}'", {"app_name": target_lower}
+
+        return None
+
+    @staticmethod
+    def _select_mode(
+        message: str,
+    ) -> Literal["onboard", "reason", "recover", "proactive", "execute", "chat"]:
+        if CentralOrchestrator._parse_action_intent(message) is not None:
+            return "execute"
         lower = message.lower()
         if any(k in lower for k in ("recover", "resume", "working on", "left off", "unfinished")):
             return "recover"
@@ -71,10 +104,25 @@ class CentralOrchestrator:
         message: str,
         *,
         project_id: str | None = None,
-        mode: Literal["auto", "onboard", "reason", "recover", "proactive", "chat"] = "auto",
+        mode: Literal[
+            "auto", "onboard", "reason", "recover", "proactive", "execute", "chat"
+        ] = "auto",
     ) -> OrchestratorResponse:
         """Route a user request to the appropriate specialist(s) and synthesize a response."""
         selected = self._select_mode(message) if mode == "auto" else mode
+
+        if selected == "execute":
+            parsed = self._parse_action_intent(message)
+            if parsed is not None:
+                action_type, summary, payload = parsed
+                return self._from_agent_result(
+                    await self.execution.request_action(
+                        action_type=action_type,
+                        summary=summary,
+                        payload=payload,
+                        action_tier=ActionTier.EXPLICITLY_AUTHORIZED,
+                    )
+                )
 
         if selected == "onboard":
             onboard_res = self._from_agent_result(
