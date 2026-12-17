@@ -5,7 +5,7 @@ export type EpistemicStatus =
   | "hypothesis"
   | "unknown";
 
-export type ChatMode = "auto" | "onboard" | "reason" | "recover" | "proactive" | "chat";
+export type ChatMode = "auto" | "onboard" | "reason" | "recover" | "proactive" | "plan" | "connect" | "chat";
 
 export interface HealthStatus {
   status: string;

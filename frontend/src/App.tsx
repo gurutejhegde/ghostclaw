@@ -183,6 +183,11 @@ export function App() {
     await refreshGraph();
   }
 
+  async function handleConnectIdeas() {
+    await api.connectIdeas(projectId || undefined);
+    await refreshGraph();
+  }
+
   async function handleResolveApproval(id: string, decision: "approved" | "rejected") {
     await api.resolveApproval(id, decision);
     await refreshApprovals();
@@ -355,6 +360,8 @@ export function App() {
               >
                 <option value="auto">Auto Route</option>
                 <option value="onboard">Onboard</option>
+                <option value="plan">Action Plan</option>
+                <option value="connect">Connect Ideas</option>
                 <option value="reason">Reasoning Partner</option>
                 <option value="recover">Recover Context</option>
                 <option value="proactive">Proactive Check</option>
@@ -424,6 +431,9 @@ export function App() {
               </button>
               <button type="button" className="btn" onClick={() => void handleSimulate()}>
                 Simulate Observation
+              </button>
+              <button type="button" className="btn" onClick={() => void handleConnectIdeas()}>
+                Connect Ideas
               </button>
             </div>
 

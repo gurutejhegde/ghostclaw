@@ -116,6 +116,43 @@ CREATE TABLE IF NOT EXISTS permissions (
     granted_at TEXT,
     notes TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id TEXT PRIMARY KEY,
+    action_type TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    command_json TEXT NOT NULL DEFAULT '[]',
+    ok INTEGER NOT NULL DEFAULT 1,
+    detail TEXT NOT NULL DEFAULT '',
+    approval_id TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ppi_activity_logs (
+    id TEXT PRIMARY KEY,
+    project_id TEXT,
+    category TEXT NOT NULL,
+    duration_minutes INTEGER NOT NULL,
+    source TEXT NOT NULL DEFAULT 'manual',
+    summary TEXT NOT NULL DEFAULT '',
+    epistemic_status TEXT NOT NULL DEFAULT 'observed',
+    occurred_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ppi_activity_time ON ppi_activity_logs(occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ppi_activity_proj ON ppi_activity_logs(project_id);
+
+CREATE TABLE IF NOT EXISTS ppi_feedback (
+    id TEXT PRIMARY KEY,
+    recommendation_key TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    user_note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ppi_feedback_key ON ppi_feedback(recommendation_key);
 """
 
 

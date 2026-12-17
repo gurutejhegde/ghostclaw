@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from ghostclaw.agents.base import AgentResult
 from ghostclaw.agents.execution_agent import ExecutionAgent
+from ghostclaw.agents.idea_connector import IdeaConnector
 from ghostclaw.agents.intent_discovery import IntentDiscoveryAgent
 from ghostclaw.agents.memory_agent import MemoryAgent
 from ghostclaw.agents.proactive_agent import ProactiveIntelligenceAgent
@@ -16,6 +17,7 @@ from ghostclaw.agents.work_session_agent import WorkSessionAgent
 from ghostclaw.execution.app_controller import DEFAULT_ALLOWED_APPS
 from ghostclaw.llm.base import LLMClient, LLMProviderError
 from ghostclaw.models.epistemic import ActionTier, EpistemicStatus, NodeType
+from ghostclaw.ppi.engine import PerformanceIntelligenceEngine
 
 
 class OrchestratorResponse(BaseModel):
@@ -41,6 +43,8 @@ class CentralOrchestrator:
         self.proactive = ProactiveIntelligenceAgent(llm=llm, memory=memory)
         self.work_session = WorkSessionAgent(llm=llm, memory=memory)
         self.execution = ExecutionAgent(llm=llm, memory=memory)
+        self.idea_connector = IdeaConnector(llm=llm, memory=memory)
+        self.ppi = PerformanceIntelligenceEngine(memory=memory, llm=llm)
 
     @staticmethod
     def _parse_action_intent(message: str) -> tuple[str, str, dict[str, object]] | None:
@@ -60,6 +64,16 @@ class CentralOrchestrator:
         if any(k in lower for k in ("mute", "unmute")):
             return "media_control", "Toggle audio mute", {"action": "mute"}
 
+        if lower.startswith(("take a note:", "note:", "write a note:")):
+            body = message.split(":", maxsplit=1)[1].strip()
+            if body:
+                title = body[:50]
+                return (
+                    "save_note",
+                    f"Save note '{title}'",
+                    {"title": title, "content": body},
+                )
+
         if lower.startswith(("open ", "launch ", "start ")):
             target = message.strip().split(maxsplit=1)[1].strip()
             target_lower = target.lower()
@@ -73,12 +87,31 @@ class CentralOrchestrator:
     @staticmethod
     def _select_mode(
         message: str,
-    ) -> Literal["onboard", "reason", "recover", "proactive", "execute", "chat"]:
+    ) -> Literal[
+        "onboard", "reason", "recover", "proactive", "plan", "connect", "ppi", "execute", "chat"
+    ]:
         if CentralOrchestrator._parse_action_intent(message) is not None:
             return "execute"
         lower = message.lower()
+        if any(k in lower for k in ("make a plan", "action plan", "turn this into steps", "plan:")):
+            return "plan"
+        if any(
+            k in lower
+            for k in (
+                "weekly review",
+                "performance review",
+                "time allocation",
+                "procrastinat",
+                "bottleneck",
+                "habit",
+                "how am i doing",
+            )
+        ):
+            return "ppi"
         if any(k in lower for k in ("recover", "resume", "working on", "left off", "unfinished")):
             return "recover"
+        if any(k in lower for k in ("connect ideas", "link ideas", "related ideas", "connections")):
+            return "connect"
         if any(k in lower for k in ("should i", "let's use", "decide", "trade-off", "compare")):
             return "reason"
         if any(k in lower for k in ("my goal", "i am building", "onboard", "i want to learn")):
@@ -105,7 +138,16 @@ class CentralOrchestrator:
         *,
         project_id: str | None = None,
         mode: Literal[
-            "auto", "onboard", "reason", "recover", "proactive", "execute", "chat"
+            "auto",
+            "onboard",
+            "reason",
+            "recover",
+            "proactive",
+            "plan",
+            "connect",
+            "ppi",
+            "execute",
+            "chat",
         ] = "auto",
     ) -> OrchestratorResponse:
         """Route a user request to the appropriate specialist(s) and synthesize a response."""
@@ -145,6 +187,22 @@ class CentralOrchestrator:
             return self._from_agent_result(
                 await self.proactive.evaluate(project_id=project_id)
             )
+        if selected == "plan":
+            return self._from_agent_result(
+                await self.reasoning_partner.build_action_plan(message, project_id=project_id)
+            )
+        if selected == "connect":
+            return self._from_agent_result(
+                await self.idea_connector.connect_ideas(project_id=project_id)
+            )
+        if selected == "ppi":
+            review = await self.ppi.generate_weekly_review(project_id=project_id)
+            return OrchestratorResponse(
+                reply=review.narrative_summary,
+                routed_to=["ppi_engine"],
+                epistemic_status=review.epistemic_status,
+                clarification_questions=review.clarification_questions,
+            )
 
         # General contextual chat grounded in Intention Graph
         context = await self.memory.get_project_context(project_id=project_id, limit=10)
@@ -160,7 +218,13 @@ class CentralOrchestrator:
         try:
             resp = await self.llm.complete(
                 prompt,
-                system="You are GhostClaw, a thoughtful Personal Cognitive Agent.",
+                system=(
+                    "You are GhostClaw, a sharp, warm, and grounded Personal Cognitive Partner. "
+                    "Speak naturally like a thoughtful human collaborator—concise, direct, and "
+                    "occasionally dryly witty, never robotic or overly formal. "
+                    "Focused intelligence always comes first: distinguish confirmed facts from "
+                    "hypotheses, and challenge weak assumptions constructively."
+                ),
             )
             reply_text = resp.text.strip()
         except LLMProviderError as exc:

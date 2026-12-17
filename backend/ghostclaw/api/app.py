@@ -18,11 +18,19 @@ from ghostclaw import __version__
 from ghostclaw.agents.memory_agent import MemoryAgent
 from ghostclaw.agents.orchestrator import CentralOrchestrator, OrchestratorResponse
 from ghostclaw.config import Settings, get_settings
+from ghostclaw.execution.manifest import CommandManifest, NotesManager
 from ghostclaw.llm import LLMClient, build_llm_client
 from ghostclaw.memory.graph_store import IntentionGraphStore
-from ghostclaw.models.epistemic import ApprovalStatus, EpistemicStatus
+from ghostclaw.models.epistemic import (
+    ApprovalStatus,
+    EdgeType,
+    EpistemicStatus,
+    LifecycleState,
+    NodeType,
+)
 from ghostclaw.observation.base import PermissionManager
 from ghostclaw.observation.discovery import LocalResourceDiscovery
+from ghostclaw.observation.extractor import MarkItDownExtractor
 from ghostclaw.observation.simulated import SimulatedObservationAdapter
 from ghostclaw.observation.watcher import WatchdogManager
 from ghostclaw.voice.kairo_bridge import KairoBridgeError, KairoVoiceBridge
@@ -43,7 +51,35 @@ class AppState:
 class ChatRequest(BaseModel):
     message: str
     project_id: str | None = None
-    mode: Literal["auto", "onboard", "reason", "recover", "proactive", "chat"] = "auto"
+    mode: Literal[
+        "auto", "onboard", "reason", "recover", "proactive", "plan", "connect", "ppi", "chat"
+    ] = "auto"
+
+
+class PpiActivityRequest(BaseModel):
+    project_id: str | None = None
+    category: str = "coding"
+    duration_minutes: int = 30
+    summary: str = ""
+    user_confirmed: bool = False
+
+
+class PpiFeedbackRequest(BaseModel):
+    recommendation_key: str
+    outcome: Literal["helpful", "not_helpful", "deferred", "adjusted"]
+    user_note: str = ""
+
+
+class PpiGoalAdjustRequest(BaseModel):
+    node_id: str
+    proposed_title: str | None = None
+    proposed_lifecycle: LifecycleState | None = None
+    rationale: str
+
+
+class ReadUrlRequest(BaseModel):
+    url: str
+    project_id: str | None = None
 
 
 class ApprovalDecisionRequest(BaseModel):
@@ -193,6 +229,58 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return node.model_dump(mode="json")
 
+    @app.post("/graph/connect")
+    async def connect_graph_ideas(
+        req: Request, project_id: str | None = None
+    ) -> dict[str, Any]:
+        st = _state(req)
+        res = await st.orchestrator.idea_connector.connect_ideas(project_id=project_id)
+        return res.model_dump(mode="json")
+
+    @app.post("/observations/read-url")
+    async def read_url_and_ingest(body: ReadUrlRequest, req: Request) -> dict[str, Any]:
+        st = _state(req)
+        extractor = MarkItDownExtractor()
+        try:
+            doc = await extractor.extract_url(body.url)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        preview = doc.chunks[0][:400] if doc.chunks else ""
+        res_node = await st.memory.record_observation(
+            node_type=NodeType.RESOURCE,
+            title=doc.title,
+            content=preview,
+            project_id=body.project_id,
+            source_type="observation",
+            source_id="url_reader",
+            epistemic_status=EpistemicStatus.OBSERVED,
+            metadata={"url": doc.path, "concepts": doc.concepts, "chunk_count": len(doc.chunks)},
+        )
+        for concept in doc.concepts[:5]:
+            c_node = await st.memory.record_hypothesis(
+                node_type=NodeType.KNOWLEDGE,
+                title=f"Concept: {concept}",
+                content=f"Extracted from {doc.path}",
+                project_id=body.project_id,
+                source_id="url_reader",
+            )
+            await st.memory.link_nodes(
+                source_node_id=c_node.id,
+                target_node_id=res_node.id,
+                edge_type=EdgeType.DERIVED_FROM,
+                rationale="Deep reading URL extraction",
+                source_type="observation",
+                source_id="url_reader",
+                epistemic_status=EpistemicStatus.HYPOTHESIS,
+            )
+        return {
+            "resource_id": res_node.id,
+            "title": doc.title,
+            "concepts": doc.concepts,
+            "chunk_count": len(doc.chunks),
+        }
+
     @app.get("/recovery")
     async def recover_session(
         req: Request, project_id: str | None = None
@@ -241,6 +329,83 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return resolved.model_dump(mode="json")
+
+    @app.get("/audit")
+    async def list_audit(
+        req: Request, limit: int = Query(default=50, ge=1, le=200)
+    ) -> list[dict[str, Any]]:
+        st = _state(req)
+        return await st.store.list_audit_logs(limit=limit)
+
+    @app.get("/notes")
+    async def list_notes(req: Request) -> list[dict[str, str]]:
+        st = _state(req)
+        mgr = NotesManager(st.settings.notes_dir)
+        return [{"name": p.name, "path": str(p)} for p in mgr.list_notes()]
+
+    @app.get("/commands")
+    async def list_commands(req: Request) -> dict[str, dict[str, object]]:
+        st = _state(req)
+        return CommandManifest(st.settings.commands_manifest_path).load_commands()
+
+    @app.post("/automation/pause")
+    async def pause_automation(req: Request) -> dict[str, bool]:
+        st = _state(req)
+        st.orchestrator.execution.automation_paused = True
+        return {"automation_paused": True}
+
+    @app.post("/automation/resume")
+    async def resume_automation(req: Request) -> dict[str, bool]:
+        st = _state(req)
+        st.orchestrator.execution.automation_paused = False
+        return {"automation_paused": False}
+
+    @app.post("/ppi/activity")
+    async def log_ppi_activity(body: PpiActivityRequest, req: Request) -> dict[str, str]:
+        st = _state(req)
+        act_id = await st.orchestrator.ppi.record_activity(
+            project_id=body.project_id,
+            category=body.category,
+            duration_minutes=body.duration_minutes,
+            summary=body.summary,
+            user_confirmed=body.user_confirmed,
+        )
+        return {"id": act_id}
+
+    @app.get("/ppi/review")
+    async def get_ppi_review(
+        req: Request,
+        days: int = Query(default=7, ge=1, le=90),
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        st = _state(req)
+        report = await st.orchestrator.ppi.generate_weekly_review(
+            window_days=days, project_id=project_id
+        )
+        return report.model_dump(mode="json")
+
+    @app.post("/ppi/feedback")
+    async def submit_ppi_feedback(body: PpiFeedbackRequest, req: Request) -> dict[str, str]:
+        st = _state(req)
+        fb_id = await st.orchestrator.ppi.record_feedback(
+            recommendation_key=body.recommendation_key,
+            outcome=body.outcome,
+            user_note=body.user_note,
+        )
+        return {"id": fb_id}
+
+    @app.post("/ppi/adjust-goal")
+    async def propose_ppi_goal_adjustment(
+        body: PpiGoalAdjustRequest, req: Request
+    ) -> dict[str, Any]:
+        st = _state(req)
+        item = await st.orchestrator.ppi.propose_goal_adjustment(
+            node_id=body.node_id,
+            proposed_title=body.proposed_title,
+            proposed_lifecycle=body.proposed_lifecycle,
+            rationale=body.rationale,
+        )
+        return item.model_dump(mode="json")
 
     @app.get("/permissions")
     async def list_permissions(req: Request) -> list[dict[str, Any]]:

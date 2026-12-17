@@ -22,6 +22,7 @@ from ghostclaw.models.epistemic import (
     NodeType,
     Provenance,
     WorkSessionCheckpoint,
+    new_id,
     utc_now,
 )
 
@@ -507,6 +508,92 @@ class IntentionGraphStore:
             for r in rows
         ]
 
+    async def record_ppi_activity(
+        self,
+        *,
+        project_id: str | None,
+        category: str,
+        duration_minutes: int,
+        source: str = "manual",
+        summary: str = "",
+        epistemic_status: EpistemicStatus = EpistemicStatus.OBSERVED,
+        occurred_at: datetime | None = None,
+    ) -> str:
+        """Persist a work-focused activity/time span for PPI analysis."""
+        act_id = new_id("act")
+        ts = (occurred_at or utc_now()).isoformat()
+        await self.conn.execute(
+            """
+            INSERT INTO ppi_activity_logs (
+                id, project_id, category, duration_minutes, source,
+                summary, epistemic_status, occurred_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                act_id,
+                project_id,
+                category,
+                max(1, duration_minutes),
+                source,
+                summary,
+                epistemic_status.value,
+                ts,
+            ),
+        )
+        await self.conn.commit()
+        return act_id
+
+    async def list_ppi_activities(
+        self,
+        *,
+        since: datetime | None = None,
+        project_id: str | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Retrieve PPI activity spans filtered by optional time window and project."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since is not None:
+            clauses.append("occurred_at >= ?")
+            params.append(since.isoformat())
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM ppi_activity_logs {where} ORDER BY occurred_at DESC LIMIT ?"
+        params.append(limit)
+        async with self.conn.execute(sql, params) as cur:
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def record_ppi_feedback(
+        self,
+        *,
+        recommendation_key: str,
+        outcome: str,
+        user_note: str = "",
+    ) -> str:
+        """Persist user feedback on a PPI recommendation so the system learns."""
+        fb_id = new_id("fb")
+        await self.conn.execute(
+            """
+            INSERT INTO ppi_feedback (id, recommendation_key, outcome, user_note, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (fb_id, recommendation_key, outcome, user_note, utc_now().isoformat()),
+        )
+        await self.conn.commit()
+        return fb_id
+
+    async def list_ppi_feedback(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        """List historical PPI recommendation feedback."""
+        async with self.conn.execute(
+            "SELECT * FROM ppi_feedback ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
     async def resolve_approval(self, approval_id: str, status: ApprovalStatus) -> ApprovalItem:
         """Approve or reject a queued item."""
         if status == ApprovalStatus.PENDING:
@@ -525,3 +612,56 @@ class IntentionGraphStore:
             if item.id == approval_id:
                 return item
         raise KeyError(f"Approval not found after update: {approval_id}")
+
+    async def record_audit_log(
+        self,
+        *,
+        action_type: str,
+        target: str = "",
+        command: list[str] | None = None,
+        ok: bool = True,
+        detail: str = "",
+        approval_id: str | None = None,
+    ) -> str:
+        """Record an executed action or command in the local SQLite audit log."""
+        audit_id = new_id("audit")
+        await self.conn.execute(
+            """
+            INSERT INTO audit_log (
+                id, action_type, target, command_json, ok, detail, approval_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                audit_id,
+                action_type,
+                target,
+                json.dumps(command or []),
+                1 if ok else 0,
+                detail,
+                approval_id,
+                utc_now().isoformat(),
+            ),
+        )
+        await self.conn.commit()
+        return audit_id
+
+    async def list_audit_logs(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """Return recent audit log entries."""
+        async with self.conn.execute(
+            "SELECT * FROM audit_log ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [
+            {
+                "id": r["id"],
+                "action_type": r["action_type"],
+                "target": r["target"],
+                "command": json.loads(r["command_json"]),
+                "ok": bool(r["ok"]),
+                "detail": r["detail"],
+                "approval_id": r["approval_id"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]

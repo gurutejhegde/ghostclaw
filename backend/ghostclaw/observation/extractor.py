@@ -6,7 +6,9 @@ import re
 from collections import Counter
 from pathlib import Path
 from typing import Protocol, runtime_checkable
+from urllib.parse import urlparse
 
+import httpx
 from markitdown import MarkItDown
 from pydantic import BaseModel, Field
 
@@ -139,6 +141,63 @@ class MarkItDownExtractor:
         return ExtractedDocument(
             path=str(file_path),
             title=file_path.name,
+            suffix=suffix,
+            markdown=truncated,
+            chunks=chunks,
+            concepts=concepts,
+            extractor_used=extractor_used,
+        )
+
+    async def extract_url(
+        self,
+        url: str,
+        *,
+        timeout_seconds: float = 20.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> ExtractedDocument:
+        """Fetch a web article, paper, or doc URL and convert it to agent-ready Markdown."""
+        parsed = urlparse(url.strip())
+        if parsed.scheme not in {"http", "https"}:
+            raise ValueError(f"Unsupported URL scheme: '{parsed.scheme}'")
+
+        async with httpx.AsyncClient(
+            timeout=timeout_seconds,
+            follow_redirects=True,
+            transport=transport,
+        ) as client:
+            resp = await client.get(url, headers={"User-Agent": "GhostClaw/0.1"})
+            resp.raise_for_status()
+
+        content_type = resp.headers.get("content-type", "").lower()
+        suffix = ".html"
+        if "pdf" in content_type or parsed.path.lower().endswith(".pdf"):
+            suffix = ".pdf"
+        elif "markdown" in content_type or parsed.path.lower().endswith(".md"):
+            suffix = ".md"
+        elif "text/plain" in content_type or parsed.path.lower().endswith(".txt"):
+            suffix = ".txt"
+
+        if suffix in PLAIN_TEXT_SUFFIXES:
+            raw_text = resp.text
+            extractor_used = "plain"
+        else:
+            import tempfile
+
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
+                tmp.write(resp.content)
+                tmp.flush()
+                result = self._md.convert(tmp.name)
+            raw_text = result.text_content or ""
+            extractor_used = "markitdown"
+
+        truncated = raw_text[: self.max_chars]
+        chunks = chunk_markdown(truncated, max_chars=self.chunk_size)
+        concepts = extract_concepts(truncated)
+        title = Path(parsed.path).name or parsed.netloc
+
+        return ExtractedDocument(
+            path=url,
+            title=title,
             suffix=suffix,
             markdown=truncated,
             chunks=chunks,

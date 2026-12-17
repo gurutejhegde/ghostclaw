@@ -42,7 +42,15 @@ Every node and relationship in the Intention Graph carries an `epistemic_status`
   2. *User-confirmed changes* (organizing files, updating confirmed memory) — queued for approval.
   3. *Explicitly authorized execution* (running commands, modifying system resources) — requires explicit per-action authorization.
 
-## 5. Resource Profile & Known V1 Limitations
+## 5. Personal Performance Intelligence (PPI)
+
+GhostClaw models goal/habit tracking, time allocation, bottleneck detection, procrastination alerts, feedback learning, weekly reviews, and dynamic goal adjustments as one unified subsystem (`backend/ghostclaw/ppi/`):
+
+- **Evidence over guesses:** Compares `confirmed` intentions/commitments against `observed` activity spans (`ppi_activity_logs`), work sessions, and `audit_log`.
+- **Feedback loop:** Stores user responses in `ppi_feedback` so unhelpful recommendations are suppressed in future reviews.
+- **Approval-gated calibration:** Dynamic goal adjustments (`propose_goal_adjustment`) enter the Approval Queue rather than silently altering `confirmed` goals.
+
+## 6. Resource Profile & Known V1 Limitations
 
 - **Core RAM:** ~120–250 MB for GhostClaw backend + SQLite + UI.
 - **Local LLM (Ollama):** `qwen2.5:3b` (~2–2.5 GB RAM) for routing/classification; `qwen2.5:7b` (~4.5–5.5 GB RAM) on-demand for deep reasoning.

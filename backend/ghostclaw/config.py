@@ -51,6 +51,16 @@ class Settings(BaseSettings):
     observation_mode: Literal["simulated", "real"] = "simulated"
     allowed_watch_dirs: list[Path] = Field(default_factory=list)
 
+    # Safe notes & command manifest
+    notes_dir: Path = Field(
+        default_factory=lambda: Path.home() / "Notes" / "GhostClaw",
+        description="Dedicated directory for GhostClaw-managed Markdown notes.",
+    )
+    commands_manifest_path: Path = Field(
+        default_factory=lambda: Path.home() / ".config" / "ghostclaw" / "commands.json",
+        description="Allowlisted command manifest JSON file.",
+    )
+
     @property
     def db_path(self) -> Path:
         """Full path to the centralized SQLite Intention Graph database."""

@@ -70,13 +70,64 @@ async def _handle_slash_command(
         try:
             resolved = await memory.approve_and_apply(arg)
             print(f"[approved] {resolved.id}: {resolved.summary}")
-            if resolved.target_type in {"open_app", "open_target", "media_control"}:
+            if resolved.target_type in {
+                "open_app",
+                "open_target",
+                "media_control",
+                "save_note",
+                "run_manifest_command",
+            }:
                 exec_res = await execution.execute_approved(
-                    resolved.id, allowed_dirs=allowed_dirs
+                    resolved.id,
+                    allowed_dirs=allowed_dirs,
+                    notes_dir=cfg.notes_dir,
+                    manifest_path=cfg.commands_manifest_path,
                 )
                 print(f"[executed] {exec_res.response_text}")
         except (KeyError, PermissionError, FileNotFoundError, ValueError) as exc:
             print(f"[error] {exc}")
+        return False, project_id, mode
+
+    if cmd == "/note" and arg:
+        if "|" in arg:
+            title, content = [p.strip() for p in arg.split("|", maxsplit=1)]
+        else:
+            title, content = arg[:50], arg
+        queued = await execution.request_action(
+            action_type="save_note",
+            summary=f"Save note '{title}'",
+            payload={"title": title, "content": content, "project_id": project_id},
+            action_tier=ActionTier.USER_CONFIRMED,
+        )
+        print(f"[queued] {queued.response_text} -> run `/approve {queued.approval_ids[0]}`")
+        return False, project_id, mode
+
+    if cmd == "/run" and arg:
+        queued = await execution.request_action(
+            action_type="run_manifest_command",
+            summary=f"Run manifest command '{arg}'",
+            payload={"command_name": arg},
+            action_tier=ActionTier.EXPLICITLY_AUTHORIZED,
+        )
+        print(f"[queued] {queued.response_text} -> run `/approve {queued.approval_ids[0]}`")
+        return False, project_id, mode
+
+    if cmd == "/audit":
+        logs = await memory.store.list_audit_logs(limit=10)
+        if not logs:
+            print("[audit] No executed actions recorded yet.")
+        for entry in logs:
+            print(f"- [{entry['action_type']}] ok={entry['ok']} target={entry['target']}")
+        return False, project_id, mode
+
+    if cmd == "/pause":
+        execution.automation_paused = True
+        print("[automation] Paused (kill switch active).")
+        return False, project_id, mode
+
+    if cmd == "/resume":
+        execution.automation_paused = False
+        print("[automation] Resumed.")
         return False, project_id, mode
 
     if cmd == "/open" and arg:
@@ -139,6 +190,73 @@ async def _handle_slash_command(
     if cmd == "/onboard" and arg:
         res = await orchestrator.handle_user_message(arg, project_id=project_id, mode="onboard")
         print(f"\nghostclaw [{res.epistemic_status.value}]> {res.reply}")
+        return False, project_id, mode
+
+    if cmd == "/plan" and arg:
+        res = await orchestrator.handle_user_message(arg, project_id=project_id, mode="plan")
+        print(f"\nghostclaw [{res.epistemic_status.value}]> {res.reply}")
+        return False, project_id, mode
+
+    if cmd == "/connect":
+        res = await orchestrator.handle_user_message(
+            "connect ideas", project_id=project_id, mode="connect"
+        )
+        print(f"\nghostclaw [{res.epistemic_status.value}]> {res.reply}")
+        return False, project_id, mode
+
+    if cmd == "/review":
+        review = await orchestrator.ppi.generate_weekly_review(project_id=project_id)
+        print(f"\nghostclaw [ppi:{review.epistemic_status.value}]> {review.narrative_summary}")
+        if review.clarification_questions:
+            print(f"  clarify: {' | '.join(review.clarification_questions)}")
+        return False, project_id, mode
+
+    if cmd == "/track" and arg:
+        parts_t = arg.split(maxsplit=2)
+        if len(parts_t) >= 2 and parts_t[0].isdigit():
+            mins = int(parts_t[0])
+            cat = parts_t[1]
+            summary = parts_t[2] if len(parts_t) > 2 else cat
+            aid = await orchestrator.ppi.record_activity(
+                project_id=project_id,
+                category=cat,
+                duration_minutes=mins,
+                summary=summary,
+                user_confirmed=True,
+            )
+            print(f"[ppi] Logged {mins}m ({cat}) [{aid}]")
+        else:
+            print("Usage: /track <minutes> <category> <summary>")
+        return False, project_id, mode
+
+    if cmd == "/feedback" and arg:
+        parts_f = arg.split(maxsplit=1)
+        if len(parts_f) == 2:
+            fb_id = await orchestrator.ppi.record_feedback(
+                recommendation_key=parts_f[0], outcome=parts_f[1]
+            )
+            print(f"[ppi] Feedback recorded [{fb_id}]")
+        else:
+            print("Usage: /feedback <rec_key> <helpful|not_helpful|deferred|adjusted>")
+        return False, project_id, mode
+
+    if cmd == "/read" and arg:
+        from ghostclaw.models.epistemic import NodeType
+        from ghostclaw.observation.extractor import MarkItDownExtractor
+
+        try:
+            doc = await MarkItDownExtractor().extract_url(arg)
+            await memory.record_observation(
+                node_type=NodeType.RESOURCE,
+                title=doc.title,
+                content=doc.chunks[0][:400] if doc.chunks else "",
+                project_id=project_id,
+                source_id="cli_url_reader",
+                metadata={"url": doc.path, "concepts": doc.concepts},
+            )
+            print(f"[read] {doc.title} ({len(doc.chunks)} chunks) | concepts: {doc.concepts}")
+        except Exception as exc:
+            print(f"[error] Could not read URL: {exc}")
         return False, project_id, mode
 
     print(

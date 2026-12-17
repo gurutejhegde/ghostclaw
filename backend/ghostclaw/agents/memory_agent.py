@@ -178,6 +178,15 @@ class MemoryAgent:
 
         if resolved.target_type == "node" and resolved.target_id:
             await self.store.confirm_node(resolved.target_id)
+        elif resolved.target_type == "adjust_goal" and resolved.target_id:
+            raw_lifecycle = payload.get("lifecycle_state")
+            lifecycle = LifecycleState(raw_lifecycle) if raw_lifecycle else None
+            await self.store.update_node(
+                resolved.target_id,
+                title=payload.get("title"),
+                lifecycle_state=lifecycle,
+                user_confirmed=True,
+            )
         elif resolved.target_type == "create_decision":
             await self.record_user_fact(
                 node_type=NodeType.DECISION,

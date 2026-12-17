@@ -44,6 +44,12 @@ export const api = {
     request<GraphNode>(`/graph/nodes/${encodeURIComponent(nodeId)}/confirm`, {
       method: "POST",
     }),
+  connectIdeas: (projectId?: string) => {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+    return request<{ response_text: string }>(`/graph/connect${qs}`, {
+      method: "POST",
+    });
+  },
   simulateObservation: (scenario: string, projectId?: string) =>
     request<OrchestratorResponse[]>("/observations/simulate", {
       method: "POST",
