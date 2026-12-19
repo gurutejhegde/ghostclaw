@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     # Optional Kairo Voice Service (/home/gurutejhegde/projects/voice)
     kairo_base_url: str = "http://127.0.0.1:8765"
     kairo_enabled: bool = False
+    kairo_autostart: bool = True
+    kairo_dir: Path = Field(
+        default_factory=lambda: Path.home() / "projects" / "voice",
+        description="Local path to the Kairo voice project for auto-start.",
+    )
 
     # Observation safety defaults (explicit opt-in required)
     observation_mode: Literal["simulated", "real"] = "simulated"

@@ -247,6 +247,29 @@ class IntentionGraphStore:
             rows = await cur.fetchall()
         return [self._row_to_node(r) for r in rows]
 
+    async def list_edges(
+        self,
+        *,
+        project_id: str | None = None,
+        limit: int = 200,
+    ) -> list[GraphEdge]:
+        """List directed edges, optionally scoped to nodes belonging to project_id."""
+        if project_id is not None:
+            sql = """
+                SELECT e.* FROM edges e
+                JOIN nodes s ON s.id = e.source_node_id
+                JOIN nodes t ON t.id = e.target_node_id
+                WHERE s.project_id = ? OR t.project_id = ?
+                ORDER BY e.updated_at DESC LIMIT ?
+            """
+            params: tuple[Any, ...] = (project_id, project_id, limit)
+        else:
+            sql = "SELECT * FROM edges ORDER BY updated_at DESC LIMIT ?"
+            params = (limit,)
+        async with self.conn.execute(sql, params) as cur:
+            rows = await cur.fetchall()
+        return [self._row_to_edge(r) for r in rows]
+
     async def search(
         self,
         query: str,
@@ -593,6 +616,120 @@ class IntentionGraphStore:
         ) as cur:
             rows = await cur.fetchall()
         return [dict(r) for r in rows]
+
+    async def create_conversation(
+        self, *, project_id: str | None = None, title: str = "New conversation"
+    ) -> dict[str, Any]:
+        """Create a persistent conversation thread."""
+        conv_id = new_id("conv")
+        now = utc_now().isoformat()
+        clean_title = title.strip()[:80] or "New conversation"
+        await self.conn.execute(
+            """
+            INSERT INTO conversations (id, project_id, title, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (conv_id, project_id, clean_title, now, now),
+        )
+        await self.conn.commit()
+        return {
+            "id": conv_id,
+            "project_id": project_id,
+            "title": clean_title,
+            "created_at": now,
+            "updated_at": now,
+        }
+
+    async def list_conversations(
+        self, *, project_id: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """List saved conversation threads, most recent first."""
+        if project_id is not None:
+            sql = (
+                "SELECT * FROM conversations WHERE project_id = ? "
+                "ORDER BY updated_at DESC LIMIT ?"
+            )
+            params: tuple[Any, ...] = (project_id, limit)
+        else:
+            sql = "SELECT * FROM conversations ORDER BY updated_at DESC LIMIT ?"
+            params = (limit,)
+        async with self.conn.execute(sql, params) as cur:
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def append_message(
+        self,
+        *,
+        conversation_id: str,
+        role: str,
+        content: str,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Append a message to a persistent conversation thread."""
+        msg_id = new_id("msg")
+        now = utc_now().isoformat()
+        await self.conn.execute(
+            """
+            INSERT INTO conversation_messages (
+                id, conversation_id, role, content, meta_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (msg_id, conversation_id, role, content, json.dumps(meta or {}), now),
+        )
+        await self.conn.execute(
+            "UPDATE conversations SET updated_at = ? WHERE id = ?",
+            (now, conversation_id),
+        )
+        await self.conn.commit()
+        return {
+            "id": msg_id,
+            "conversation_id": conversation_id,
+            "role": role,
+            "content": content,
+            "meta": meta or {},
+            "created_at": now,
+        }
+
+    async def get_conversation_messages(self, conversation_id: str) -> list[dict[str, Any]]:
+        """Return ordered messages for a conversation thread."""
+        async with self.conn.execute(
+            "SELECT * FROM conversation_messages WHERE conversation_id = ? "
+            "ORDER BY created_at ASC",
+            (conversation_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [
+            {
+                "id": r["id"],
+                "conversation_id": r["conversation_id"],
+                "role": r["role"],
+                "content": r["content"],
+                "meta": json.loads(r["meta_json"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    async def rename_conversation(self, conversation_id: str, title: str) -> bool:
+        """Update a conversation thread title."""
+        clean = title.strip()[:120]
+        if not clean:
+            return False
+        cur = await self.conn.execute(
+            "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+            (clean, utc_now().isoformat(), conversation_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def delete_conversation(self, conversation_id: str) -> bool:
+        """Delete a conversation thread and its messages."""
+        cur = await self.conn.execute(
+            "DELETE FROM conversations WHERE id = ?",
+            (conversation_id,),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
 
     async def resolve_approval(self, approval_id: str, status: ApprovalStatus) -> ApprovalItem:
         """Approve or reject a queued item."""

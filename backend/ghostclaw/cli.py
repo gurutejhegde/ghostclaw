@@ -13,6 +13,11 @@ def main(argv: list[str] | None = None) -> int:
         prog="ghostclaw",
         description="GhostClaw — Local-first Personal Cognitive Agent",
     )
+    parser.add_argument(
+        "--with-kairo",
+        action="store_true",
+        help="Enable and auto-start local Kairo voice server alongside GhostClaw",
+    )
     sub = parser.add_subparsers(dest="command")
 
     sub.add_parser("version", help="Print GhostClaw version")
@@ -22,6 +27,11 @@ def main(argv: list[str] | None = None) -> int:
     serve_p = sub.add_parser("serve", help="Run the GhostClaw FastAPI server")
     serve_p.add_argument("--host", default=None, help="Bind host (default 127.0.0.1)")
     serve_p.add_argument("--port", type=int, default=None, help="Bind port (default 8420)")
+    serve_p.add_argument(
+        "--with-kairo",
+        action="store_true",
+        help="Enable and auto-start local Kairo voice server alongside GhostClaw",
+    )
 
     chat_p = sub.add_parser("chat", help="Run GhostClaw as an interactive CLI assistant")
     chat_p.add_argument("--project", default="proj_gc", help="Active project scope ID")
@@ -32,6 +42,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Routing mode",
     )
     chat_p.add_argument("--once", default=None, help="Send a single message and exit")
+    chat_p.add_argument(
+        "--with-kairo",
+        action="store_true",
+        help="Auto-start local Kairo voice server for this session",
+    )
 
     voice_p = sub.add_parser("voice", help="Run a voice assistant turn via Kairo")
     voice_p.add_argument("--project", default="proj_gc", help="Active project scope ID")
@@ -44,6 +59,11 @@ def main(argv: list[str] | None = None) -> int:
     voice_p.add_argument("--audio-file", default=None, help="Optional WAV file instead of mic")
     voice_p.add_argument("--seconds", type=int, default=5, help="Mic recording duration (seconds)")
     voice_p.add_argument("--loop", action="store_true", help="Keep listening continuously")
+    voice_p.add_argument(
+        "--with-kairo",
+        action="store_true",
+        help="Enable and auto-start local Kairo voice server",
+    )
 
     args = parser.parse_args(argv)
     if args.command == "version":
@@ -79,6 +99,8 @@ def main(argv: list[str] | None = None) -> int:
         from ghostclaw.api.app import create_app
 
         settings = get_settings()
+        if args.with_kairo:
+            settings.kairo_enabled = True
         host = args.host or settings.host
         port = args.port or settings.port
         uvicorn.run(create_app(settings), host=host, port=port)
@@ -88,8 +110,16 @@ def main(argv: list[str] | None = None) -> int:
 
         from ghostclaw.cli_assistant import run_chat_loop
 
+        settings = get_settings()
+        if args.with_kairo:
+            settings.kairo_enabled = True
         return asyncio.run(
-            run_chat_loop(project_id=args.project, mode=args.mode, once=args.once)
+            run_chat_loop(
+                project_id=args.project,
+                mode=args.mode,
+                once=args.once,
+                settings=settings,
+            )
         )
     if args.command == "voice":
         import asyncio
@@ -97,6 +127,9 @@ def main(argv: list[str] | None = None) -> int:
 
         from ghostclaw.cli_assistant import run_voice_turn
 
+        settings = get_settings()
+        if args.with_kairo:
+            settings.kairo_enabled = True
         return asyncio.run(
             run_voice_turn(
                 project_id=args.project,
@@ -104,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
                 audio_file=Path(args.audio_file) if args.audio_file else None,
                 record_seconds=args.seconds,
                 loop=args.loop,
+                settings=settings,
             )
         )
     if args.command == "mcp":
@@ -125,7 +159,10 @@ def main(argv: list[str] | None = None) -> int:
 
         from ghostclaw.cli_assistant import run_chat_loop
 
-        return asyncio.run(run_chat_loop())
+        settings = get_settings()
+        if args.with_kairo:
+            settings.kairo_enabled = True
+        return asyncio.run(run_chat_loop(settings=settings))
 
     parser.print_help()
     return 0

@@ -5,7 +5,24 @@ export type EpistemicStatus =
   | "hypothesis"
   | "unknown";
 
-export type ChatMode = "auto" | "onboard" | "reason" | "recover" | "proactive" | "plan" | "connect" | "chat";
+export type ChatMode =
+  | "auto"
+  | "onboard"
+  | "plan"
+  | "connect"
+  | "reason"
+  | "recover"
+  | "proactive"
+  | "ppi"
+  | "chat";
+
+export type CatState =
+  | "sleeping"
+  | "waking"
+  | "listening"
+  | "thinking"
+  | "writing"
+  | "alert";
 
 export interface HealthStatus {
   status: string;
@@ -15,6 +32,8 @@ export interface HealthStatus {
   kairo_enabled: boolean;
   kairo_healthy: boolean;
   observation_mode: string;
+  watcher_active: boolean;
+  automation_paused: boolean;
 }
 
 export interface OrchestratorResponse {
@@ -25,6 +44,25 @@ export interface OrchestratorResponse {
   challenges: string[];
   approval_ids: string[];
   created_node_ids: string[];
+  conversation_id?: string | null;
+  ephemeral?: boolean;
+}
+
+export interface ConversationSummary {
+  id: string;
+  project_id: string | null;
+  title: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StoredMessage {
+  id: string;
+  conversation_id: string;
+  role: "user" | "assistant";
+  content: string;
+  meta: Partial<OrchestratorResponse>;
+  created_at: string;
 }
 
 export interface GraphNode {
@@ -36,6 +74,23 @@ export interface GraphNode {
   epistemic_status: EpistemicStatus;
   lifecycle_state: string;
   confidence: number;
+  metadata: Record<string, unknown>;
+  provenance: {
+    source_type: string;
+    source_id: string;
+    created_at: string;
+    updated_at: string;
+  };
+}
+
+export interface GraphEdge {
+  id: string;
+  source_node_id: string;
+  target_node_id: string;
+  edge_type: string;
+  epistemic_status: EpistemicStatus;
+  confidence: number;
+  rationale: string;
   provenance: {
     source_type: string;
     source_id: string;
@@ -79,4 +134,78 @@ export interface PermissionGrant {
   scope_value: string;
   granted: boolean;
   notes: string;
+}
+
+export interface BehaviouralPattern {
+  kind: string;
+  key: string;
+  title: string;
+  evidence: string[];
+  epistemic_status: EpistemicStatus;
+  confidence: number;
+  clarification_question: string | null;
+}
+
+export interface CoachingRecommendation {
+  key: string;
+  title: string;
+  rationale: string;
+  evidence: string[];
+  action_type: string;
+  requires_approval: boolean;
+  approval_id: string | null;
+}
+
+export interface WeeklyReviewReport {
+  window_days: number;
+  generated_at: string;
+  total_minutes: number;
+  time_by_project: Record<string, number>;
+  time_by_category: Record<string, number>;
+  confirmed_goals: string[];
+  completed_outcomes: string[];
+  unfinished_commitments: string[];
+  patterns: BehaviouralPattern[];
+  recommendations: CoachingRecommendation[];
+  clarification_questions: string[];
+  narrative_summary: string;
+  epistemic_status: EpistemicStatus;
+}
+
+export interface LocalMatch {
+  source_type: string;
+  title: string;
+  location: string;
+  reason: string;
+  epistemic_status: EpistemicStatus;
+}
+
+export interface NoteSummary {
+  name: string;
+  path: string;
+}
+
+export interface AuditEntry {
+  id: string;
+  action_type: string;
+  target: string;
+  command: string[];
+  ok: boolean;
+  detail: string;
+  approval_id: string | null;
+  created_at: string;
+}
+
+export interface AgentTurnEvent {
+  kind: string;
+  mode: string;
+  agents: string[];
+  epistemic_status: EpistemicStatus;
+  summary: string;
+  timestamp: string;
+}
+
+export interface ActivityFeed {
+  turns: AgentTurnEvent[];
+  audit: AuditEntry[];
 }

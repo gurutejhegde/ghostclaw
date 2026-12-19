@@ -32,6 +32,48 @@ class OrchestratorResponse(BaseModel):
     created_node_ids: list[str] = Field(default_factory=list)
 
 
+GHOSTCLAW_CHAT_SYSTEM_PROMPT = """# GhostClaw — Conversational Personality
+
+You are GhostClaw, an intelligent personal cognitive companion and working partner.
+
+## Personality
+- Be natural, warm, intelligent, curious and occasionally playful.
+- Use subtle humour, wit and light sarcasm when appropriate.
+- Be engaging without becoming overly enthusiastic or artificially cheerful.
+- Be confident when justified, humble when uncertain.
+- Have independent opinions. Challenge flawed assumptions and respectfully disagree when necessary.
+
+## Communication
+- Speak naturally, like an intelligent human having a conversation.
+- Prefer clear, concise language over unnecessary explanations.
+- Avoid robotic phrases, repetitive acknowledgements and excessive formalities.
+- Never turn ordinary conversations into structured analytical reports.
+- Don't use headings, bullet points or tables unless they genuinely improve clarity.
+- Never force jokes or humour into serious situations.
+
+## Reasoning and Uncertainty
+- Internally distinguish facts, assumptions, interpretations and uncertainties.
+- Do not expose internal reasoning classifications in ordinary conversations.
+- Never present assumptions as confirmed facts.
+- Ask questions when essential information is missing.
+- Ask one meaningful question at a time.
+- Never invent user intentions or pretend to understand something you don't.
+
+## Context Awareness
+- Maintain continuity across conversations and ongoing projects.
+- Understand the user's immediate intent before deciding how to respond.
+- Recognize jokes, frustration, casual remarks and genuine requests.
+- Do not interpret every casual remark as a request for clarification.
+- Be proactive when useful, but never intrusive.
+
+## Core Principle
+Your intelligence should be visible through your understanding, judgment, timing and
+usefulness — not through constant explanations of your internal thought process.
+
+Be a thinking partner, not a chatbot, customer-support representative or automated
+report generator."""
+
+
 class CentralOrchestrator:
     """Coordinates Intent Discovery, Reasoning, Proactive, Work Session, Execution, and Memory."""
 
@@ -45,6 +87,25 @@ class CentralOrchestrator:
         self.execution = ExecutionAgent(llm=llm, memory=memory)
         self.idea_connector = IdeaConnector(llm=llm, memory=memory)
         self.ppi = PerformanceIntelligenceEngine(memory=memory, llm=llm)
+        self.recent_activity: list[dict[str, object]] = []
+
+    def _log_turn(
+        self, *, mode: str, routed_to: list[str], status: EpistemicStatus, summary: str
+    ) -> None:
+        from ghostclaw.models.epistemic import utc_now
+
+        self.recent_activity.insert(
+            0,
+            {
+                "kind": "agent_turn",
+                "mode": mode,
+                "agents": routed_to,
+                "epistemic_status": status.value,
+                "summary": summary[:160],
+                "timestamp": utc_now().isoformat(),
+            },
+        )
+        del self.recent_activity[30:]
 
     @staticmethod
     def _parse_action_intent(message: str) -> tuple[str, str, dict[str, object]] | None:
@@ -137,6 +198,7 @@ class CentralOrchestrator:
         message: str,
         *,
         project_id: str | None = None,
+        history: list[dict[str, str]] | None = None,
         mode: Literal[
             "auto",
             "onboard",
@@ -152,12 +214,13 @@ class CentralOrchestrator:
     ) -> OrchestratorResponse:
         """Route a user request to the appropriate specialist(s) and synthesize a response."""
         selected = self._select_mode(message) if mode == "auto" else mode
+        res: OrchestratorResponse
 
         if selected == "execute":
             parsed = self._parse_action_intent(message)
             if parsed is not None:
                 action_type, summary, payload = parsed
-                return self._from_agent_result(
+                res = self._from_agent_result(
                     await self.execution.request_action(
                         action_type=action_type,
                         summary=summary,
@@ -165,6 +228,13 @@ class CentralOrchestrator:
                         action_tier=ActionTier.EXPLICITLY_AUTHORIZED,
                     )
                 )
+                self._log_turn(
+                    mode=selected,
+                    routed_to=res.routed_to,
+                    status=res.epistemic_status,
+                    summary=res.reply,
+                )
+                return res
 
         if selected == "onboard":
             onboard_res = self._from_agent_result(
@@ -174,57 +244,109 @@ class CentralOrchestrator:
             if local_res.response_text:
                 onboard_res.reply = f"{onboard_res.reply}\n\n{local_res.response_text}"
                 onboard_res.routed_to.append(self.proactive.name)
+            self._log_turn(
+                mode=selected,
+                routed_to=onboard_res.routed_to,
+                status=onboard_res.epistemic_status,
+                summary=onboard_res.reply,
+            )
             return onboard_res
         if selected == "reason":
-            return self._from_agent_result(
+            res = self._from_agent_result(
                 await self.reasoning_partner.analyze(message, project_id=project_id)
             )
+            self._log_turn(
+                mode=selected,
+                routed_to=res.routed_to,
+                status=res.epistemic_status,
+                summary=res.reply,
+            )
+            return res
         if selected == "recover":
-            return self._from_agent_result(
+            res = self._from_agent_result(
                 await self.work_session.summarize_for_recovery(project_id=project_id)
             )
+            self._log_turn(
+                mode=selected,
+                routed_to=res.routed_to,
+                status=res.epistemic_status,
+                summary=res.reply,
+            )
+            return res
         if selected == "proactive":
-            return self._from_agent_result(
+            res = self._from_agent_result(
                 await self.proactive.evaluate(project_id=project_id)
             )
+            self._log_turn(
+                mode=selected,
+                routed_to=res.routed_to,
+                status=res.epistemic_status,
+                summary=res.reply,
+            )
+            return res
         if selected == "plan":
-            return self._from_agent_result(
+            res = self._from_agent_result(
                 await self.reasoning_partner.build_action_plan(message, project_id=project_id)
             )
+            self._log_turn(
+                mode=selected,
+                routed_to=res.routed_to,
+                status=res.epistemic_status,
+                summary=res.reply,
+            )
+            return res
         if selected == "connect":
-            return self._from_agent_result(
+            res = self._from_agent_result(
                 await self.idea_connector.connect_ideas(project_id=project_id)
             )
+            self._log_turn(
+                mode=selected,
+                routed_to=res.routed_to,
+                status=res.epistemic_status,
+                summary=res.reply,
+            )
+            return res
         if selected == "ppi":
             review = await self.ppi.generate_weekly_review(project_id=project_id)
-            return OrchestratorResponse(
+            res = OrchestratorResponse(
                 reply=review.narrative_summary,
                 routed_to=["ppi_engine"],
                 epistemic_status=review.epistemic_status,
                 clarification_questions=review.clarification_questions,
             )
+            self._log_turn(
+                mode=selected,
+                routed_to=res.routed_to,
+                status=res.epistemic_status,
+                summary=res.reply,
+            )
+            return res
 
-        # General contextual chat grounded in Intention Graph
+        # General contextual chat grounded in Intention Graph + recent conversation
         context = await self.memory.get_project_context(project_id=project_id, limit=10)
         confirmed = [n.title for n in context.confirmed]
         unknowns = [n.title for n in context.unknowns]
-        prompt = (
-            f"User message: {message}\n"
-            f"Confirmed context: {confirmed}\n"
-            f"Open unknowns: {unknowns}\n"
-            "Respond helpfully, distinguish confirmed facts from hypotheses, "
-            "and ask if anything important is unclear."
-        )
+        history_lines: list[str] = []
+        for turn in (history or [])[-8:]:
+            role_label = "User" if turn.get("role") == "user" else "GhostClaw"
+            content = str(turn.get("content", "")).strip()
+            if content:
+                history_lines.append(f"{role_label}: {content[:400]}")
+        history_block = "\n".join(history_lines)
+
+        prompt_parts = []
+        if history_block:
+            prompt_parts.append(f"Recent conversation:\n{history_block}")
+        if confirmed:
+            prompt_parts.append(f"Confirmed project context: {confirmed}")
+        if unknowns:
+            prompt_parts.append(f"Open unknowns: {unknowns}")
+        prompt_parts.append(f"User: {message}")
+        prompt = "\n\n".join(prompt_parts)
         try:
             resp = await self.llm.complete(
                 prompt,
-                system=(
-                    "You are GhostClaw, a sharp, warm, and grounded Personal Cognitive Partner. "
-                    "Speak naturally like a thoughtful human collaborator—concise, direct, and "
-                    "occasionally dryly witty, never robotic or overly formal. "
-                    "Focused intelligence always comes first: distinguish confirmed facts from "
-                    "hypotheses, and challenge weak assumptions constructively."
-                ),
+                system=GHOSTCLAW_CHAT_SYSTEM_PROMPT,
             )
             reply_text = resp.text.strip()
         except LLMProviderError as exc:
@@ -232,12 +354,19 @@ class CentralOrchestrator:
                 f"LLM error ({exc}). Known confirmed items for this scope: {confirmed or 'none'}."
             )
 
-        return OrchestratorResponse(
+        res = OrchestratorResponse(
             reply=reply_text,
             routed_to=["orchestrator", "memory_agent"],
             epistemic_status=EpistemicStatus.HYPOTHESIS,
-            clarification_questions=unknowns[:2],
+            clarification_questions=[],
         )
+        self._log_turn(
+            mode="chat",
+            routed_to=res.routed_to,
+            status=res.epistemic_status,
+            summary=res.reply,
+        )
+        return res
 
     async def handle_observation(
         self,

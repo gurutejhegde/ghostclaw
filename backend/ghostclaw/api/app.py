@@ -8,7 +8,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query, Request, UploadFile
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
@@ -33,7 +41,7 @@ from ghostclaw.observation.discovery import LocalResourceDiscovery
 from ghostclaw.observation.extractor import MarkItDownExtractor
 from ghostclaw.observation.simulated import SimulatedObservationAdapter
 from ghostclaw.observation.watcher import WatchdogManager
-from ghostclaw.voice.kairo_bridge import KairoBridgeError, KairoVoiceBridge
+from ghostclaw.voice.kairo_bridge import KairoBridgeError, KairoProcessManager, KairoVoiceBridge
 
 
 @dataclass
@@ -54,6 +62,18 @@ class ChatRequest(BaseModel):
     mode: Literal[
         "auto", "onboard", "reason", "recover", "proactive", "plan", "connect", "ppi", "chat"
     ] = "auto"
+    conversation_id: str | None = None
+    ephemeral: bool = False
+
+
+class ChatResponse(OrchestratorResponse):
+    conversation_id: str | None = None
+    ephemeral: bool = False
+
+
+class CreateConversationRequest(BaseModel):
+    project_id: str | None = None
+    title: str = "New conversation"
 
 
 class PpiActivityRequest(BaseModel):
@@ -121,6 +141,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             base_url=cfg.kairo_base_url,
             enabled=cfg.kairo_enabled,
         )
+        kairo_proc = KairoProcessManager(
+            bridge=kairo,
+            kairo_dir=cfg.kairo_dir,
+            autostart=cfg.kairo_autostart,
+        )
+        if cfg.kairo_enabled:
+            await kairo_proc.ensure_running()
         watcher = WatchdogManager(permissions=permissions, memory=memory)
         if cfg.observation_mode == "real":
             await watcher.start()
@@ -138,6 +165,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             watcher.stop()
+            kairo_proc.stop()
             await store.close()
 
     app = FastAPI(
@@ -185,16 +213,87 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "kairo_healthy": await st.kairo.health_check(),
             "observation_mode": st.settings.observation_mode,
             "watcher_active": st.watcher.is_running,
+            "automation_paused": st.orchestrator.execution.automation_paused,
         }
 
-    @app.post("/chat", response_model=OrchestratorResponse)
-    async def chat(body: ChatRequest, req: Request) -> OrchestratorResponse:
+    @app.post("/chat", response_model=ChatResponse)
+    async def chat(body: ChatRequest, req: Request) -> ChatResponse:
         st = _state(req)
-        return await st.orchestrator.handle_user_message(
+        prior_history: list[dict[str, str]] = []
+        if not body.ephemeral and body.conversation_id:
+            prior_msgs = await st.store.get_conversation_messages(body.conversation_id)
+            prior_history = [
+                {"role": str(m["role"]), "content": str(m["content"])}
+                for m in prior_msgs
+            ]
+        res = await st.orchestrator.handle_user_message(
             body.message,
             project_id=body.project_id,
+            history=prior_history,
             mode=body.mode,
         )
+        conv_id: str | None = None
+        if not body.ephemeral:
+            conv_id = body.conversation_id
+            if not conv_id:
+                created = await st.store.create_conversation(
+                    project_id=body.project_id,
+                    title=body.message.strip()[:60] or "New conversation",
+                )
+                conv_id = created["id"]
+            await st.store.append_message(
+                conversation_id=conv_id,
+                role="user",
+                content=body.message,
+            )
+            await st.store.append_message(
+                conversation_id=conv_id,
+                role="assistant",
+                content=res.reply,
+                meta=res.model_dump(mode="json"),
+            )
+        return ChatResponse(**res.model_dump(), conversation_id=conv_id, ephemeral=body.ephemeral)
+
+    @app.get("/conversations")
+    async def list_conversations(
+        req: Request,
+        project_id: str | None = None,
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> list[dict[str, Any]]:
+        st = _state(req)
+        return await st.store.list_conversations(project_id=project_id, limit=limit)
+
+    @app.post("/conversations")
+    async def create_conversation(
+        body: CreateConversationRequest, req: Request
+    ) -> dict[str, Any]:
+        st = _state(req)
+        return await st.store.create_conversation(
+            project_id=body.project_id, title=body.title
+        )
+
+    @app.get("/conversations/{conversation_id}/messages")
+    async def get_conversation_messages(
+        conversation_id: str, req: Request
+    ) -> list[dict[str, Any]]:
+        st = _state(req)
+        return await st.store.get_conversation_messages(conversation_id)
+
+    @app.patch("/conversations/{conversation_id}")
+    async def rename_conversation(
+        conversation_id: str, body: CreateConversationRequest, req: Request
+    ) -> dict[str, bool]:
+        st = _state(req)
+        updated = await st.store.rename_conversation(conversation_id, body.title)
+        return {"updated": updated}
+
+    @app.delete("/conversations/{conversation_id}")
+    async def delete_conversation(conversation_id: str, req: Request) -> dict[str, bool]:
+        st = _state(req)
+        deleted = await st.store.delete_conversation(conversation_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        return {"deleted": True}
 
     @app.get("/graph/nodes")
     async def list_graph_nodes(
@@ -219,6 +318,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 limit=limit,
             )
         return [n.model_dump(mode="json") for n in nodes]
+
+    @app.get("/graph/edges")
+    async def list_graph_edges(
+        req: Request,
+        project_id: str | None = None,
+        limit: int = Query(default=200, ge=1, le=500),
+    ) -> list[dict[str, Any]]:
+        st = _state(req)
+        edges = await st.store.list_edges(project_id=project_id, limit=limit)
+        return [e.model_dump(mode="json") for e in edges]
 
     @app.post("/graph/nodes/{node_id}/confirm")
     async def confirm_graph_node(node_id: str, req: Request) -> dict[str, Any]:
@@ -324,11 +433,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             if body.decision == "approved":
                 resolved = await st.memory.approve_and_apply(approval_id)
+                if resolved.target_type in {
+                    "open_app",
+                    "open_target",
+                    "media_control",
+                    "save_note",
+                    "run_manifest_command",
+                }:
+                    try:
+                        await st.orchestrator.execution.execute_approved(
+                            resolved.id,
+                            allowed_dirs=st.settings.allowed_watch_dirs,
+                            notes_dir=st.settings.notes_dir,
+                            manifest_path=st.settings.commands_manifest_path,
+                        )
+                    except (PermissionError, FileNotFoundError, ValueError) as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
             else:
                 resolved = await st.memory.reject_approval(approval_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return resolved.model_dump(mode="json")
+
+    @app.get("/activity")
+    async def list_agent_activity(req: Request) -> dict[str, Any]:
+        st = _state(req)
+        audit = await st.store.list_audit_logs(limit=20)
+        return {
+            "turns": st.orchestrator.recent_activity[:20],
+            "audit": audit,
+        }
 
     @app.get("/audit")
     async def list_audit(
@@ -342,6 +476,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         st = _state(req)
         mgr = NotesManager(st.settings.notes_dir)
         return [{"name": p.name, "path": str(p)} for p in mgr.list_notes()]
+
+    @app.get("/notes/{filename}")
+    async def read_note(filename: str, req: Request) -> dict[str, str]:
+        st = _state(req)
+        mgr = NotesManager(st.settings.notes_dir)
+        try:
+            safe_path = mgr._safe_note_path(filename)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if not safe_path.is_file():
+            raise HTTPException(status_code=404, detail="Note not found")
+        return {"name": safe_path.name, "content": safe_path.read_text(encoding="utf-8")}
 
     @app.get("/commands")
     async def list_commands(req: Request) -> dict[str, dict[str, object]]:
@@ -461,6 +607,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             results.append(res.model_dump(mode="json"))
         return results
 
+    @app.get("/voice/voices")
+    async def voice_list(req: Request) -> list[dict[str, Any]]:
+        st = _state(req)
+        return await st.kairo.list_voices()
+
     @app.post("/voice/transcribe")
     async def voice_transcribe(file: UploadFile, req: Request) -> dict[str, str]:
         st = _state(req)
@@ -480,6 +631,92 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return Response(content=wav, media_type="audio/wav")
         except KairoBridgeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.websocket("/ws/voice")
+    async def voice_realtime_ws(
+        websocket: WebSocket,
+        project_id: str | None = None,
+        voice: str = "hinglish_warm_female",
+        language_mode: str = "hinglish",
+    ) -> None:
+        """Full-duplex voice relay: browser PCM16 <-> Kairo WS /v1/realtime <-> Orchestrator."""
+        import asyncio
+        import json
+
+        import websockets
+
+        st: AppState = websocket.app.state.gc
+        await websocket.accept()
+        if not st.settings.kairo_enabled:
+            await websocket.send_json({"type": "error", "detail": "Kairo voice is disabled."})
+            await websocket.close(code=1008)
+            return
+
+        try:
+            async with websockets.connect(st.kairo.realtime_ws_url) as kairo_ws:
+                await kairo_ws.send(
+                    json.dumps(
+                        {
+                            "type": "session.update",
+                            "data": {"language_mode": language_mode, "voice": voice},
+                        }
+                    )
+                )
+
+                async def browser_to_kairo() -> None:
+                    while True:
+                        msg = await websocket.receive()
+                        if msg.get("bytes") is not None:
+                            await kairo_ws.send(msg["bytes"])
+                        elif msg.get("text") is not None:
+                            await kairo_ws.send(msg["text"])
+
+                async def kairo_to_browser() -> None:
+                    async for raw in kairo_ws:
+                        if isinstance(raw, bytes):
+                            await websocket.send_bytes(raw)
+                            continue
+                        await websocket.send_text(raw)
+                        try:
+                            ev = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        if ev.get("type") == "stt.final":
+                            transcript = str(ev.get("data", {}).get("text", "")).strip()
+                            if transcript:
+                                orch_res = await st.orchestrator.handle_user_message(
+                                    transcript, project_id=project_id, mode="auto"
+                                )
+                                await websocket.send_json(
+                                    {
+                                        "type": "ghostclaw.reply",
+                                        "data": orch_res.model_dump(mode="json"),
+                                    }
+                                )
+                                if orch_res.reply:
+                                    await kairo_ws.send(
+                                        json.dumps(
+                                            {
+                                                "type": "tts.synthesize",
+                                                "data": {"text": orch_res.reply, "final": True},
+                                            }
+                                        )
+                                    )
+
+                t1 = asyncio.create_task(browser_to_kairo())
+                t2 = asyncio.create_task(kairo_to_browser())
+                _, pending = await asyncio.wait(
+                    {t1, t2}, return_when=asyncio.FIRST_COMPLETED
+                )
+                for p in pending:
+                    p.cancel()
+        except WebSocketDisconnect:
+            pass
+        except Exception as exc:
+            try:
+                await websocket.send_json({"type": "error", "detail": str(exc)})
+            except Exception:
+                pass
 
     if dist_dir.is_dir():
         app.mount("/", StaticFiles(directory=dist_dir, html=True), name="frontend")

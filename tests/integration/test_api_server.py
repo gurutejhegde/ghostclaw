@@ -83,6 +83,19 @@ def test_fastapi_full_workflow(tmp_path: Path) -> None:
         assert rec_res.status_code == 200
         assert "summary" in rec_res.json()
 
-        # 6. Kairo voice disabled returns 503 cleanly
+        # 6. Kairo voice disabled returns 503 cleanly and empty voices list
         voice_res = client.post("/voice/synthesize", json={"text": "Hello"})
         assert voice_res.status_code == 503
+        voices_list = client.get("/voice/voices")
+        assert voices_list.status_code == 200
+        assert voices_list.json() == []
+
+        # 7. Visual Graph edges & Real Agent Activity endpoints
+        edges_res = client.get("/graph/edges", params={"project_id": "proj_gc"})
+        assert edges_res.status_code == 200
+        assert isinstance(edges_res.json(), list)
+
+        act_res = client.get("/activity")
+        assert act_res.status_code == 200
+        assert "turns" in act_res.json() and len(act_res.json()["turns"]) >= 1
+        assert "audit" in act_res.json()

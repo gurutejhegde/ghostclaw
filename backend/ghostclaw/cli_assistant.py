@@ -11,20 +11,104 @@ from typing import Literal
 from ghostclaw.agents.execution_agent import ExecutionAgent
 from ghostclaw.agents.memory_agent import MemoryAgent
 from ghostclaw.agents.orchestrator import CentralOrchestrator
+from ghostclaw.cli_prompt import (
+    ChoiceOption,
+    build_prompt_session,
+    format_bottom_toolbar,
+    format_prompt_message,
+    interactive_choose,
+    is_interactive_tty,
+)
+from ghostclaw.cli_ui import (
+    agent_route_for_turn,
+    make_console,
+    render_approvals_table,
+    render_banner,
+    render_discover_table,
+    render_help,
+    render_nodes_table,
+    render_reply,
+    render_review,
+)
 from ghostclaw.config import Settings, get_settings
 from ghostclaw.llm import build_llm_client
 from ghostclaw.memory.graph_store import IntentionGraphStore
 from ghostclaw.models.epistemic import ActionTier, ApprovalStatus
 from ghostclaw.observation.base import PermissionManager
 from ghostclaw.observation.discovery import LocalResourceDiscovery
-from ghostclaw.voice.kairo_bridge import KairoBridgeError, KairoVoiceBridge
+from ghostclaw.voice.kairo_bridge import KairoBridgeError, KairoProcessManager, KairoVoiceBridge
 
 ChatMode = Literal["auto", "onboard", "reason", "recover", "proactive", "chat"]
+
+
+EXECUTION_APPROVAL_TYPES = {
+    "open_app",
+    "open_target",
+    "media_control",
+    "save_note",
+    "run_manifest_command",
+}
+
+
+async def _apply_or_reject_approval(
+    approval_id: str,
+    decision: str,
+    *,
+    memory: MemoryAgent,
+    execution: ExecutionAgent,
+    allowed_dirs: list[Path],
+    cfg: Settings,
+) -> None:
+    """Apply or reject a queued approval item and print the outcome."""
+    if decision == "approve":
+        resolved = await memory.approve_and_apply(approval_id)
+        print(f"[approved] {resolved.id}: {resolved.summary}")
+        if resolved.target_type in EXECUTION_APPROVAL_TYPES:
+            exec_res = await execution.execute_approved(
+                resolved.id,
+                allowed_dirs=allowed_dirs,
+                notes_dir=cfg.notes_dir,
+                manifest_path=cfg.commands_manifest_path,
+            )
+            print(f"[executed] {exec_res.response_text}")
+    elif decision == "reject":
+        await memory.store.resolve_approval(approval_id, ApprovalStatus.REJECTED)
+        print(f"[rejected] {approval_id}")
+
+
+async def _prompt_approval_selector(
+    approval_id: str,
+    *,
+    summary: str,
+    memory: MemoryAgent,
+    execution: ExecutionAgent,
+    allowed_dirs: list[Path],
+    cfg: Settings,
+) -> None:
+    """Offer an inline ↑/↓ + Enter approval prompt when running in an interactive TTY."""
+    choice = await interactive_choose(
+        f"Action queued: {summary}",
+        [
+            ChoiceOption("approve", "Approve & execute", "Apply this action now"),
+            ChoiceOption("defer", "Defer", "Keep pending in /approvals"),
+            ChoiceOption("reject", "Reject", "Dismiss this action"),
+        ],
+    )
+    if choice in {"approve", "reject"}:
+        await _apply_or_reject_approval(
+            approval_id,
+            choice,
+            memory=memory,
+            execution=execution,
+            allowed_dirs=allowed_dirs,
+            cfg=cfg,
+        )
 
 
 async def _handle_slash_command(
     line: str,
     *,
+    console: object,
     orchestrator: CentralOrchestrator,
     memory: MemoryAgent,
     execution: ExecutionAgent,
@@ -34,6 +118,9 @@ async def _handle_slash_command(
     cfg: Settings,
 ) -> tuple[bool, str, ChatMode]:
     """Handle local CLI slash commands. Returns (should_exit, project_id, mode)."""
+    from rich.console import Console
+
+    con = console if isinstance(console, Console) else make_console()
     parts = line.strip().split(maxsplit=1)
     cmd = parts[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
@@ -45,25 +132,52 @@ async def _handle_slash_command(
         print(f"[scope] project_id={arg}")
         return False, arg, mode
 
-    if cmd == "/mode" and arg in {"auto", "onboard", "reason", "recover", "proactive", "chat"}:
-        new_mode: ChatMode = arg  # type: ignore[assignment]
-        print(f"[mode] {new_mode}")
-        return False, project_id, new_mode
+    if cmd == "/mode":
+        if arg in {"auto", "onboard", "reason", "recover", "proactive", "chat"}:
+            new_mode: ChatMode = arg  # type: ignore[assignment]
+            print(f"[mode] {new_mode}")
+            return False, project_id, new_mode
+        picked = await interactive_choose(
+            "Select cognitive routing mode",
+            [
+                ChoiceOption("auto", "auto", "Route based on your message"),
+                ChoiceOption("onboard", "onboard", "Capture goals & match local files"),
+                ChoiceOption("reason", "reason", "Critique plans & assumptions"),
+                ChoiceOption("recover", "recover", "Summarize recent work context"),
+                ChoiceOption("proactive", "proactive", "Surface next steps & alerts"),
+                ChoiceOption("chat", "chat", "Direct conversational assistant"),
+            ],
+        )
+        if picked:
+            print(f"[mode] {picked}")
+            return False, project_id, picked  # type: ignore[return-value]
+        return False, project_id, mode
 
     if cmd == "/nodes":
         nodes = await memory.store.list_nodes(project_id=project_id, limit=20)
-        if not nodes:
-            print(f"[graph] No nodes for project '{project_id}'.")
-        for n in nodes:
-            print(f"- [{n.epistemic_status.value}] ({n.node_type.value}) {n.title} [{n.id}]")
+        render_nodes_table(con, nodes, project_id)
         return False, project_id, mode
 
     if cmd == "/approvals":
         items = await memory.store.list_approvals(status=ApprovalStatus.PENDING)
-        if not items:
-            print("[approvals] No pending approvals.")
-        for item in items:
-            print(f"- {item.id}: {item.summary} (by {item.proposed_by})")
+        render_approvals_table(con, items)
+        if items and is_interactive_tty():
+            picked_id = await interactive_choose(
+                "Select a pending approval to act on",
+                [ChoiceOption(it.id, it.summary, it.id) for it in items[:8]]
+                + [ChoiceOption("__skip__", "Back", "Leave approvals pending")],
+            )
+            if picked_id and picked_id != "__skip__":
+                target = next((it for it in items if it.id == picked_id), None)
+                if target is not None:
+                    await _prompt_approval_selector(
+                        target.id,
+                        summary=target.summary,
+                        memory=memory,
+                        execution=execution,
+                        allowed_dirs=allowed_dirs,
+                        cfg=cfg,
+                    )
         return False, project_id, mode
 
     if cmd == "/approve" and arg:
@@ -154,7 +268,19 @@ async def _handle_slash_command(
         return False, project_id, mode
 
     if cmd == "/clear":
-        print("\033[2J\033[H", end="")
+        con.clear()
+        pending = await memory.store.list_approvals(status=ApprovalStatus.PENDING)
+        recent = await memory.store.list_nodes(project_id=project_id, limit=3)
+        render_banner(
+            con,
+            provider=cfg.llm_provider,
+            project_id=project_id,
+            mode=mode,
+            pending_approvals=len(pending),
+            cat_mood="alert" if pending else "awake",
+            kairo_ready=cfg.kairo_enabled,
+            recent_nodes=recent,
+        )
         return False, project_id, mode
 
     if cmd == "/status":
@@ -169,46 +295,71 @@ async def _handle_slash_command(
     if cmd == "/discover" and arg:
         discovery = LocalResourceDiscovery(memory, PermissionManager(memory.store))
         matches = await discovery.discover_for_topic(arg, limit=8)
-        if not matches:
-            print(f"[discover] No local matches for '{arg}'.")
-        for m in matches:
-            print(f"- [{m.source_type}] {m.title} ({m.location}) — {m.reason}")
+        render_discover_table(con, matches, arg)
         return False, project_id, mode
 
     if cmd == "/recover":
         res = await orchestrator.handle_user_message(
             "recover", project_id=project_id, mode="recover"
         )
-        print(f"\nghostclaw [{res.epistemic_status.value}]> {res.reply}")
+        render_reply(
+            con,
+            reply=res.reply,
+            epistemic_status=res.epistemic_status,
+            clarifications=res.clarification_questions,
+            approval_ids=res.approval_ids,
+        )
         return False, project_id, mode
 
     if cmd == "/reason" and arg:
         res = await orchestrator.handle_user_message(arg, project_id=project_id, mode="reason")
-        print(f"\nghostclaw [{res.epistemic_status.value}]> {res.reply}")
+        render_reply(
+            con,
+            reply=res.reply,
+            epistemic_status=res.epistemic_status,
+            clarifications=res.clarification_questions,
+            approval_ids=res.approval_ids,
+        )
         return False, project_id, mode
 
     if cmd == "/onboard" and arg:
         res = await orchestrator.handle_user_message(arg, project_id=project_id, mode="onboard")
-        print(f"\nghostclaw [{res.epistemic_status.value}]> {res.reply}")
+        render_reply(
+            con,
+            reply=res.reply,
+            epistemic_status=res.epistemic_status,
+            clarifications=res.clarification_questions,
+            approval_ids=res.approval_ids,
+        )
         return False, project_id, mode
 
     if cmd == "/plan" and arg:
         res = await orchestrator.handle_user_message(arg, project_id=project_id, mode="plan")
-        print(f"\nghostclaw [{res.epistemic_status.value}]> {res.reply}")
+        render_reply(
+            con,
+            reply=res.reply,
+            epistemic_status=res.epistemic_status,
+            clarifications=res.clarification_questions,
+            approval_ids=res.approval_ids,
+        )
         return False, project_id, mode
 
     if cmd == "/connect":
         res = await orchestrator.handle_user_message(
             "connect ideas", project_id=project_id, mode="connect"
         )
-        print(f"\nghostclaw [{res.epistemic_status.value}]> {res.reply}")
+        render_reply(
+            con,
+            reply=res.reply,
+            epistemic_status=res.epistemic_status,
+            clarifications=res.clarification_questions,
+            approval_ids=res.approval_ids,
+        )
         return False, project_id, mode
 
     if cmd == "/review":
         review = await orchestrator.ppi.generate_weekly_review(project_id=project_id)
-        print(f"\nghostclaw [ppi:{review.epistemic_status.value}]> {review.narrative_summary}")
-        if review.clarification_questions:
-            print(f"  clarify: {' | '.join(review.clarification_questions)}")
+        render_review(con, review)
         return False, project_id, mode
 
     if cmd == "/track" and arg:
@@ -259,22 +410,7 @@ async def _handle_slash_command(
             print(f"[error] Could not read URL: {exc}")
         return False, project_id, mode
 
-    print(
-        "Commands:\n"
-        "  /status                Show LLM, scope, mode, and pending approvals\n"
-        "  /discover <topic>      Find related local files, workspaces, and tools\n"
-        "  /onboard <goal>        Record confirmed goal + match local resources\n"
-        "  /reason <thought>      Critique a plan or decision\n"
-        "  /recover               Summarize latest work session\n"
-        "  /mode <mode>           Switch mode (auto|onboard|reason|recover|proactive|chat)\n"
-        "  /project <id>          Switch active project scope\n"
-        "  /nodes                 List Intention Graph nodes\n"
-        "  /approvals             List pending approvals\n"
-        "  /approve <id>          Approve & execute a queued item\n"
-        "  /open <app|url|path>   Queue app/URL/file launch\n"
-        "  /media <action>        Queue media/volume control\n"
-        "  /clear | /exit         Clear screen or quit"
-    )
+    render_help(con)
     return False, project_id, mode
 
 
@@ -292,6 +428,10 @@ async def run_chat_loop(
     memory = MemoryAgent(store)
     llm = build_llm_client(cfg)
     orchestrator = CentralOrchestrator(llm=llm, memory=memory)
+    kairo_bridge = KairoVoiceBridge(base_url=cfg.kairo_base_url, enabled=cfg.kairo_enabled)
+    kairo_proc = KairoProcessManager(
+        bridge=kairo_bridge, kairo_dir=cfg.kairo_dir, autostart=cfg.kairo_autostart
+    )
 
     try:
         if once is not None:
@@ -303,15 +443,51 @@ async def run_chat_loop(
                 print(f"Clarify: {' | '.join(res.clarification_questions)}")
             return 0
 
-        print(
-            f"GhostClaw Assistant | provider={cfg.llm_provider} | "
-            f"project={project_id} | mode={mode}"
+        console = make_console()
+        kairo_ready = False
+        if cfg.kairo_enabled:
+            kairo_ready = await kairo_proc.ensure_running()
+        pending = await memory.store.list_approvals(status=ApprovalStatus.PENDING)
+        recent_nodes = await memory.store.list_nodes(project_id=project_id, limit=3)
+        render_banner(
+            console,
+            provider=cfg.llm_provider,
+            project_id=project_id,
+            mode=mode,
+            pending_approvals=len(pending),
+            cat_mood="alert" if pending else "awake",
+            kairo_ready=kairo_ready,
+            recent_nodes=recent_nodes,
         )
-        print("Type /help for commands, /exit to quit.")
+
+        use_tty_prompt = is_interactive_tty()
+        prompt_session = (
+            build_prompt_session(history_path=cfg.data_dir / "cli_history.txt")
+            if use_tty_prompt
+            else None
+        )
+
+        active_conv_id: str | None = None
+        conv_history: list[dict[str, str]] = []
 
         while True:
             try:
-                line = input("\nyou> ").strip()
+                if prompt_session is not None:
+                    pending_now = await memory.store.list_approvals(status=ApprovalStatus.PENDING)
+                    toolbar = format_bottom_toolbar(
+                        provider=cfg.llm_provider,
+                        project_id=project_id,
+                        mode=mode,
+                        pending_approvals=len(pending_now),
+                        kairo_ready=kairo_ready,
+                    )
+                    raw_line = await prompt_session.prompt_async(
+                        format_prompt_message(project_id),
+                        bottom_toolbar=toolbar,
+                    )
+                    line = raw_line.strip()
+                else:
+                    line = input("\nyou> ").strip()
             except (EOFError, KeyboardInterrupt):
                 print("\nBye.")
                 break
@@ -319,8 +495,45 @@ async def run_chat_loop(
             if not line:
                 continue
             if line.startswith("/") or line.lower() in {"exit", "quit"}:
+                lower_cmd = line.strip().lower()
+                if lower_cmd == "/new":
+                    active_conv_id = None
+                    conv_history = []
+                    print("[chat] Started a new conversation thread.")
+                    continue
+                if lower_cmd == "/resume" or lower_cmd.startswith("/resume "):
+                    parts_r = line.strip().split(maxsplit=1)
+                    arg_id = parts_r[1].strip() if len(parts_r) > 1 else ""
+                    convs = await memory.store.list_conversations(project_id=project_id, limit=15)
+                    if not convs:
+                        print("[chat] No saved conversations for this project yet.")
+                        continue
+                    picked_conv = arg_id or await interactive_choose(
+                        "Resume a conversation",
+                        [
+                            ChoiceOption(c["id"], c["title"], c["updated_at"][:16])
+                            for c in convs[:8]
+                        ],
+                    )
+                    if not picked_conv:
+                        picked_conv = convs[0]["id"] if not use_tty_prompt else None
+                    if picked_conv:
+                        msgs = await memory.store.get_conversation_messages(picked_conv)
+                        active_conv_id = picked_conv
+                        conv_history = [
+                            {"role": str(m["role"]), "content": str(m["content"])}
+                            for m in msgs
+                        ]
+                        print(f"[resumed] {picked_conv} ({len(msgs)} messages)")
+                        for m in msgs[-4:]:
+                            who = "you" if m["role"] == "user" else "ghostclaw"
+                            snippet = str(m["content"]).replace("\n", " ")[:120]
+                            print(f"  {who}> {snippet}")
+                    continue
+
                 should_exit, project_id, mode = await _handle_slash_command(
                     line,
+                    console=console,
                     orchestrator=orchestrator,
                     memory=memory,
                     execution=orchestrator.execution,
@@ -333,16 +546,60 @@ async def run_chat_loop(
                     break
                 continue
 
-            res = await orchestrator.handle_user_message(
-                line, project_id=project_id, mode=mode
+            route = agent_route_for_turn(mode, line)
+            if console.is_terminal:
+                with console.status(
+                    f"[#38bdf8]GhostCat is thinking[/] · [#64748b]{route}[/]",
+                    spinner="dots",
+                ):
+                    res = await orchestrator.handle_user_message(
+                        line, project_id=project_id, history=conv_history, mode=mode
+                    )
+            else:
+                res = await orchestrator.handle_user_message(
+                    line, project_id=project_id, history=conv_history, mode=mode
+                )
+            if active_conv_id is None:
+                created_conv = await memory.store.create_conversation(
+                    project_id=project_id,
+                    title=line[:60] or "CLI conversation",
+                )
+                active_conv_id = created_conv["id"]
+            await memory.store.append_message(
+                conversation_id=active_conv_id,
+                role="user",
+                content=line,
             )
-            print(f"\nghostclaw [{res.epistemic_status.value}]> {res.reply}")
-            if res.clarification_questions:
-                print(f"  clarify: {' | '.join(res.clarification_questions)}")
-            if res.approval_ids:
-                print(f"  approve: /approve {res.approval_ids[0]}")
+            await memory.store.append_message(
+                conversation_id=active_conv_id,
+                role="assistant",
+                content=res.reply,
+                meta=res.model_dump(mode="json"),
+            )
+            conv_history.append({"role": "user", "content": line})
+            conv_history.append({"role": "assistant", "content": res.reply})
+            render_reply(
+                console,
+                reply=res.reply,
+                epistemic_status=res.epistemic_status,
+                clarifications=res.clarification_questions,
+                approval_ids=res.approval_ids,
+                route_label=route,
+            )
+            if res.approval_ids and use_tty_prompt:
+                item = await memory.store.get_approval(res.approval_ids[0])
+                summary = item.summary if item is not None else res.approval_ids[0]
+                await _prompt_approval_selector(
+                    res.approval_ids[0],
+                    summary=summary,
+                    memory=memory,
+                    execution=orchestrator.execution,
+                    allowed_dirs=cfg.allowed_watch_dirs,
+                    cfg=cfg,
+                )
         return 0
     finally:
+        kairo_proc.stop()
         await store.close()
 
 
@@ -358,12 +615,18 @@ async def run_voice_turn(
     """Run one or more voice turns via Kairo (transcribe -> orchestrator -> TTS playback)."""
     cfg = settings or get_settings()
     kairo = KairoVoiceBridge(base_url=cfg.kairo_base_url, enabled=cfg.kairo_enabled)
+    kairo_proc = KairoProcessManager(
+        bridge=kairo, kairo_dir=cfg.kairo_dir, autostart=cfg.kairo_autostart
+    )
+    if cfg.kairo_enabled:
+        await kairo_proc.ensure_running()
 
     if not await kairo.health_check():
+        kairo_proc.stop()
         print(
             "Kairo voice service is disabled or offline. "
             "Start Kairo at /home/gurutejhegde/projects/voice (`uv run kairo serve`) "
-            "and set GHOSTCLAW_KAIRO_ENABLED=true in .env."
+            "or run with `--with-kairo` / `GHOSTCLAW_KAIRO_ENABLED=true`."
         )
         return 1
 
@@ -446,4 +709,5 @@ async def run_voice_turn(
             if not loop or audio_file is not None:
                 return 0
     finally:
+        kairo_proc.stop()
         await store.close()
