@@ -65,6 +65,32 @@ def main(argv: list[str] | None = None) -> int:
         help="Enable and auto-start local Kairo voice server",
     )
 
+    ghosty_p = sub.add_parser(
+        "ghosty", help="Start an interactive Ghosty screen-perception & action session"
+    )
+    ghosty_p.add_argument(
+        "--mode",
+        default="dry_run",
+        choices=["dry_run", "guide", "live"],
+        help="Ghosty safety mode (default dry_run)",
+    )
+    ghosty_p.add_argument("--project", default="proj_gc", help="Active project scope ID")
+    ghosty_p.add_argument("--once", default=None, help="Run a single Ghosty command and exit")
+    ghosty_p.add_argument("--voice", action="store_true", help="Run Ghosty in voice mode via Kairo")
+    ghosty_p.add_argument("--seconds", type=int, default=5, help="Mic recording duration (seconds)")
+    ghosty_p.add_argument(
+        "--with-kairo",
+        action="store_true",
+        help="Enable and auto-start local Kairo voice server",
+    )
+    ghosty_p.add_argument(
+        "--float",
+        action="store_true",
+        dest="float_ui",
+        help="Launch the always-on-top floating Ghosty desktop window",
+    )
+    ghosty_p.add_argument("--status", action="store_true", help="Print Ghosty status and exit")
+
     args = parser.parse_args(argv)
     if args.command == "version":
         print(f"ghostclaw {__version__}")
@@ -145,6 +171,31 @@ def main(argv: list[str] | None = None) -> int:
 
         mcp_main()
         return 0
+    if args.command == "ghosty":
+        if args.float_ui:
+            from ghostclaw.ghosty.floating_ui import GhostyFloatingWindow
+
+            s = get_settings()
+            GhostyFloatingWindow(server_url=f"http://{s.host}:{s.port}").run()
+            return 0
+        import asyncio
+
+        from ghostclaw.cli_assistant import run_ghosty_loop
+
+        settings = get_settings()
+        if args.with_kairo:
+            settings.kairo_enabled = True
+        return asyncio.run(
+            run_ghosty_loop(
+                project_id=args.project,
+                mode=args.mode,
+                once=args.once,
+                voice=args.voice,
+                record_seconds=args.seconds,
+                status_only=args.status,
+                settings=settings,
+            )
+        )
     if args.command == "config":
         settings = get_settings()
         print(f"data_dir={settings.data_dir}")
@@ -166,6 +217,76 @@ def main(argv: list[str] | None = None) -> int:
 
     parser.print_help()
     return 0
+
+
+def ghosty_main(argv: list[str] | None = None) -> int:
+    """Dedicated `ghosty` CLI entrypoint routed through GhostClaw."""
+    parser = argparse.ArgumentParser(
+        prog="ghosty",
+        description="Ghosty — GhostClaw screen-perception & safe computer-action mode",
+    )
+    parser.add_argument(
+        "--mode",
+        default="dry_run",
+        choices=["dry_run", "guide", "live"],
+        help="Execution safety mode (default dry_run)",
+    )
+    parser.add_argument("--project", default="proj_gc", help="Active project scope ID")
+    parser.add_argument("--once", default=None, help="Run a single Ghosty command and exit")
+    parser.add_argument("--voice", action="store_true", help="Run Ghosty in voice mode via Kairo")
+    parser.add_argument("--seconds", type=int, default=5, help="Mic recording duration (seconds)")
+    parser.add_argument(
+        "--with-kairo",
+        action="store_true",
+        help="Enable and auto-start local Kairo voice server",
+    )
+    parser.add_argument(
+        "--float",
+        action="store_true",
+        dest="float_ui",
+        help="Launch the always-on-top floating Ghosty desktop window",
+    )
+    parser.add_argument("--status", action="store_true", help="Show Ghosty status and exit")
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Run Ghosty environment diagnostics (display, browser, OCR, input) and exit",
+    )
+    args = parser.parse_args(argv)
+
+    if args.doctor:
+        import json as _json
+
+        from ghostclaw.ghosty.doctor import diagnose_ghosty_env
+
+        print(_json.dumps(diagnose_ghosty_env(force_refresh=True), indent=2))
+        return 0
+
+    if args.float_ui:
+        from ghostclaw.ghosty.floating_ui import GhostyFloatingWindow
+
+        s = get_settings()
+        GhostyFloatingWindow(server_url=f"http://{s.host}:{s.port}").run()
+        return 0
+
+    import asyncio
+
+    from ghostclaw.cli_assistant import run_ghosty_loop
+
+    settings = get_settings()
+    if args.with_kairo:
+        settings.kairo_enabled = True
+    return asyncio.run(
+        run_ghosty_loop(
+            project_id=args.project,
+            mode=args.mode,
+            once=args.once,
+            voice=args.voice,
+            record_seconds=args.seconds,
+            status_only=args.status,
+            settings=settings,
+        )
+    )
 
 
 if __name__ == "__main__":

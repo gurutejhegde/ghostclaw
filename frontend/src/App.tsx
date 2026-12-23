@@ -8,17 +8,23 @@ import {
   ChevronDown,
   Compass,
   Copy,
+  ExternalLink,
   History,
+  Maximize2,
   MessageSquare,
   Mic,
   MicOff,
+  Minimize2,
+  Monitor,
   Moon,
   MoreHorizontal,
   PanelLeft,
+  Pause,
   PauseCircle,
   Pencil,
   Pin,
   PinOff,
+  Play,
   PlayCircle,
   Plus,
   RotateCcw,
@@ -28,6 +34,7 @@ import {
   Trash2,
   VenetianMask,
   Volume2,
+  X,
 } from "lucide-react";
 
 import { api } from "./api";
@@ -50,10 +57,14 @@ import type {
   ChatMode,
   ConversationSummary,
   EpistemicStatus,
+  GhostyMode,
+  GhostyStatus,
   GraphEdge,
   GraphNode,
   HealthStatus,
+  LlmProviderName,
   LocalMatch,
+  ModelsDiscoveryResponse,
   NoteSummary,
   OrchestratorResponse,
   PermissionGrant,
@@ -125,9 +136,9 @@ export function App() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
   const [voices, setVoices] = useState<{ id: string; label: string }[]>([
-    { id: "hinglish_warm_female", label: "Aanya" },
+    { id: "emma", label: "Emma" },
   ]);
-  const [selectedVoice, setSelectedVoice] = useState("hinglish_warm_female");
+  const [selectedVoice, setSelectedVoice] = useState("emma");
   const [resolvedInline, setResolvedInline] = useState<Record<string, "approved" | "rejected">>({});
   const [activityFeed, setActivityFeed] = useState<ActivityFeed>({ turns: [], audit: [] });
   const captureRef = useRef<PcmCaptureHandle | null>(null);
@@ -138,6 +149,10 @@ export function App() {
   const scrollInstantRef = useRef(false);
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [voiceMenuOpen, setVoiceMenuOpen] = useState(false);
+  const [modelCatalog, setModelCatalog] = useState<ModelsDiscoveryResponse | null>(null);
+  const [selectedProvider, setSelectedProvider] = useState<LlmProviderName | null>(null);
+  const [selectedModel, setSelectedModel] = useState<string | null>(null);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem("ghostclaw_pinned_convs");
@@ -150,6 +165,27 @@ export function App() {
   const [renamingConvId, setRenamingConvId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [deleteConfirmConv, setDeleteConfirmConv] = useState<ConversationSummary | null>(null);
+  const isStandaloneWidget = useMemo(
+    () => new URLSearchParams(window.location.search).get("widget") === "ghosty",
+    []
+  );
+  const [ghosty, setGhosty] = useState<GhostyStatus | null>(null);
+  const [ghostyOpen, setGhostyOpen] = useState(() =>
+    new URLSearchParams(window.location.search).get("widget") === "ghosty"
+  );
+  const [ghostyCmd, setGhostyCmd] = useState("");
+  const [ghostyBusy, setGhostyBusy] = useState(false);
+  const [ghostyRecording, setGhostyRecording] = useState(false);
+  const [ghostyLive, setGhostyLive] = useState(false);
+  const [ghostyMinimized, setGhostyMinimized] = useState(false);
+  const [ghostyHeard, setGhostyHeard] = useState<string | null>(null);
+  const [ghostyPos, setGhostyPos] = useState<{ x: number; y: number }>(() => ({
+    x: Math.max(12, Math.round((window.innerWidth - 360) / 2)),
+    y: 12,
+  }));
+  const ghostyCaptureRef = useRef<PcmCaptureHandle | null>(null);
+  const ghostyWsRef = useRef<WebSocket | null>(null);
+  const ghostyPlayerRef = useRef<Pcm24kPlayer | null>(null);
 
   // Graph, Recovery, Notes, Approvals state
   const [nodes, setNodes] = useState<GraphNode[]>([]);
@@ -241,14 +277,22 @@ export function App() {
 
   async function refreshHealthAndCounts() {
     try {
-      const [h, appr, act] = await Promise.all([
+      const [h, appr, act, gh, mc] = await Promise.all([
         api.health(),
         api.listApprovals(),
         api.activity(),
+        api.ghostyState().catch(() => null),
+        api.listModels().catch(() => null),
       ]);
       setHealth(h);
       setApprovals(appr);
       setActivityFeed(act);
+      if (gh) setGhosty(gh);
+      if (mc) {
+        setModelCatalog(mc);
+        setSelectedProvider((prev) => prev ?? mc.default_provider);
+        setSelectedModel((prev) => prev ?? mc.default_model);
+      }
       if (h.kairo_healthy) {
         const vList = await api.voiceVoices();
         const parsed = vList
@@ -260,7 +304,14 @@ export function App() {
           .filter((x) => Boolean(x.id));
         if (parsed.length > 0) {
           setVoices(parsed);
-          if (!parsed.some((x) => x.id === selectedVoice)) setSelectedVoice(parsed[0].id);
+          if (!parsed.some((x) => x.id === selectedVoice)) {
+            const emma = parsed.find(
+              (x) =>
+                x.id.toLowerCase().includes("emma") ||
+                x.label.toLowerCase().includes("emma")
+            );
+            setSelectedVoice(emma ? emma.id : parsed[0].id);
+          }
         }
       }
     } catch {
@@ -334,6 +385,14 @@ export function App() {
       );
       setEphemeral(false);
       setActiveConvId(convId);
+      const convMeta = conversations.find((c) => c.id === convId);
+      if (convMeta?.provider && convMeta?.model) {
+        setSelectedProvider(convMeta.provider as LlmProviderName);
+        setSelectedModel(convMeta.model);
+      } else if (modelCatalog) {
+        setSelectedProvider(modelCatalog.default_provider);
+        setSelectedModel(modelCatalog.default_model);
+      }
       setTab("chat");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load conversation");
@@ -391,14 +450,15 @@ export function App() {
   }, [messages, tab]);
 
   useEffect(() => {
-    if (!modeMenuOpen && !voiceMenuOpen) return;
+    if (!modeMenuOpen && !voiceMenuOpen && !modelMenuOpen) return;
     function closeMenus() {
       setModeMenuOpen(false);
       setVoiceMenuOpen(false);
+      setModelMenuOpen(false);
     }
     window.addEventListener("click", closeMenus);
     return () => window.removeEventListener("click", closeMenus);
-  }, [modeMenuOpen, voiceMenuOpen]);
+  }, [modeMenuOpen, voiceMenuOpen, modelMenuOpen]);
 
   useEffect(() => {
     const el = composerRef.current;
@@ -424,7 +484,15 @@ export function App() {
     setMessages((prev) => [...prev, { role: "user", text: trimmed }]);
     setInput("");
     try {
-      const res = await api.chat(trimmed, projectId, mode, activeConvId, ephemeral);
+      const res = await api.chat(
+        trimmed,
+        projectId,
+        mode,
+        activeConvId,
+        ephemeral,
+        selectedProvider,
+        selectedModel
+      );
       if (!ephemeral && res.conversation_id) {
         setActiveConvId(res.conversation_id);
         void refreshConversations(false);
@@ -603,7 +671,15 @@ export function App() {
     setSending(true);
     setMessages((prev) => prev.slice(0, assistantIdx));
     try {
-      const res = await api.chat(userPrompt, projectId, mode, activeConvId, ephemeral);
+      const res = await api.chat(
+        userPrompt,
+        projectId,
+        mode,
+        activeConvId,
+        ephemeral,
+        selectedProvider,
+        selectedModel
+      );
       if (!ephemeral && res.conversation_id) {
         setActiveConvId(res.conversation_id);
         void refreshConversations(false);
@@ -641,6 +717,188 @@ export function App() {
       await refreshHealthAndCounts();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to toggle automation");
+    }
+  }
+
+  async function handleToggleGhosty() {
+    setError(null);
+    if (ghosty?.state === "running") {
+      setGhostyOpen((v) => !v);
+      return;
+    }
+    setGhostyBusy(true);
+    try {
+      const next = await api.ghostyStart(ghosty?.mode ?? "dry_run", projectId);
+      setGhosty(next);
+      setGhostyOpen(true);
+      if (!next.ok && next.error) setError(next.error);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to start Ghosty");
+    } finally {
+      setGhostyBusy(false);
+    }
+  }
+
+  async function handleGhostyStep(e: React.FormEvent) {
+    e.preventDefault();
+    const trimmed = ghostyCmd.trim();
+    if (!trimmed || ghostyBusy) return;
+    setError(null);
+    setGhostyBusy(true);
+    try {
+      const res = await api.ghostyStep(trimmed, ghosty?.mode ?? "dry_run", projectId);
+      setGhosty(res);
+      setGhostyCmd("");
+      if (!res.ok && res.error) setError(res.error);
+      await refreshHealthAndCounts();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Ghosty step failed");
+    } finally {
+      setGhostyBusy(false);
+    }
+  }
+
+  async function handleGhostyVoice() {
+    setError(null);
+    if (ghostyRecording && ghostyCaptureRef.current) {
+      const chunks = ghostyCaptureRef.current.stop();
+      ghostyCaptureRef.current = null;
+      setGhostyRecording(false);
+      setGhostyBusy(true);
+      try {
+        const wavBlob = encodeWav16k(chunks);
+        const { text } = await api.voiceTranscribe(wavBlob);
+        const spokenCmd = text.trim();
+        if (!spokenCmd) {
+          setGhostyHeard("No speech detected — try speaking closer to the mic.");
+          return;
+        }
+        setGhostyHeard(`Heard: "${spokenCmd}"`);
+        const res = await api.ghostyStep(spokenCmd, ghosty?.mode ?? "live", projectId);
+        setGhosty(res);
+        const reply = res.summary || res.last_summary;
+        if (health?.kairo_healthy && reply) {
+          void handleSpeak(reply, -1);
+        }
+        await refreshHealthAndCounts();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Ghosty voice command failed");
+      } finally {
+        setGhostyBusy(false);
+      }
+      return;
+    }
+    try {
+      setGhostyHeard(null);
+      ghostyCaptureRef.current = await startPcm16Capture(undefined, setMicRms);
+      setGhostyRecording(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Microphone access unavailable");
+    }
+  }
+
+  async function toggleGhostyLive() {
+    if (ghostyLive) {
+      ghostyCaptureRef.current?.stop();
+      ghostyCaptureRef.current = null;
+      ghostyWsRef.current?.close();
+      ghostyWsRef.current = null;
+      ghostyPlayerRef.current?.stop();
+      ghostyPlayerRef.current = null;
+      setGhostyLive(false);
+      return;
+    }
+
+    setError(null);
+    const activeMode: GhostyMode = ghosty?.mode ?? "live";
+    const player = new Pcm24kPlayer();
+    ghostyPlayerRef.current = player;
+    const ws = new WebSocket(api.voiceWsUrl(projectId || undefined, selectedVoice, "ghosty", activeMode));
+    ws.binaryType = "arraybuffer";
+    ghostyWsRef.current = ws;
+
+    ws.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer) {
+        player.enqueue(ev.data);
+        return;
+      }
+      try {
+        const msg = JSON.parse(String(ev.data)) as {
+          type: string;
+          data?: Record<string, unknown>;
+          detail?: string;
+        };
+        if (msg.type === "error") {
+          setError(msg.detail || "Ghosty live voice error");
+        } else if (msg.type === "vad.speech_start") {
+          player.stop();
+        } else if (msg.type === "stt.partial") {
+          const p = String(msg.data?.text ?? "").trim();
+          if (p) setGhostyHeard(`Listening: "${p}"`);
+        } else if (msg.type === "stt.final") {
+          const spoken = String(msg.data?.text ?? "").trim();
+          if (spoken) setGhostyHeard(`Heard: "${spoken}"`);
+        } else if (msg.type === "ghosty.result" && msg.data) {
+          setGhosty(msg.data as unknown as GhostyStatus);
+          void refreshHealthAndCounts();
+        }
+      } catch {
+        // ignore non-JSON frames
+      }
+    };
+
+    ws.onopen = async () => {
+      try {
+        ghostyCaptureRef.current = await startPcm16Capture(
+          (pcm16) => {
+            if (ws.readyState === WebSocket.OPEN) ws.send(pcm16.buffer);
+          },
+          setMicRms
+        );
+        setGhostyLive(true);
+        setGhostyHeard("Hands-free live session active — just speak.");
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Microphone access unavailable");
+        ws.close();
+      }
+    };
+
+    ws.onclose = () => {
+      ghostyCaptureRef.current?.stop();
+      ghostyCaptureRef.current = null;
+      setGhostyLive(false);
+    };
+  }
+
+  function startWidgetDrag(e: React.PointerEvent<HTMLDivElement>) {
+    if (isStandaloneWidget) return;
+    if ((e.target as HTMLElement).closest("button, select, input")) return;
+    const startX = e.clientX - ghostyPos.x;
+    const startY = e.clientY - ghostyPos.y;
+    function onMove(ev: PointerEvent) {
+      setGhostyPos({
+        x: Math.max(8, Math.min(window.innerWidth - 344, ev.clientX - startX)),
+        y: Math.max(8, Math.min(window.innerHeight - 150, ev.clientY - startY)),
+      });
+    }
+    function onUp() {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    }
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  async function handleGhostyStop() {
+    setError(null);
+    setGhostyBusy(true);
+    try {
+      const res = await api.ghostyStop();
+      setGhosty(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to stop Ghosty");
+    } finally {
+      setGhostyBusy(false);
     }
   }
 
@@ -778,6 +1036,77 @@ export function App() {
           </div>
 
           <div className="composer-right">
+            {modelCatalog && (
+              <div className="compact-menu-wrap" onClick={(e) => e.stopPropagation()}>
+                <button
+                  type="button"
+                  className="compact-trigger"
+                  aria-label="Model"
+                  aria-expanded={modelMenuOpen}
+                  title={`Provider: ${selectedProvider ?? modelCatalog.default_provider}`}
+                  onClick={() => {
+                    setModeMenuOpen(false);
+                    setVoiceMenuOpen(false);
+                    setModelMenuOpen((v) => !v);
+                  }}
+                >
+                  <span>
+                    {(selectedModel ?? modelCatalog.default_model)
+                      .replace(/^models\//, "")
+                      .slice(0, 22)}
+                  </span>
+                  <ChevronDown size={13} aria-hidden="true" />
+                </button>
+                {modelMenuOpen && (
+                  <div
+                    className="compact-popover compact-popover--right"
+                    role="listbox"
+                    aria-label="Provider and model"
+                    style={{ maxHeight: 280, overflowY: "auto", minWidth: 220 }}
+                  >
+                    {modelCatalog.providers.map((prov) => (
+                      <div key={prov.provider} style={{ marginBottom: 6 }}>
+                        <div
+                          style={{
+                            fontSize: 10,
+                            fontWeight: 600,
+                            textTransform: "uppercase",
+                            letterSpacing: "0.06em",
+                            opacity: 0.55,
+                            padding: "4px 10px 2px",
+                          }}
+                        >
+                          {prov.label}
+                          {!prov.configured ? " (unconfigured)" : ""}
+                        </div>
+                        {prov.models.map((m) => {
+                          const isSelected =
+                            selectedProvider === prov.provider && selectedModel === m;
+                          return (
+                            <button
+                              key={`${prov.provider}:${m}`}
+                              type="button"
+                              disabled={!prov.configured}
+                              className={`compact-option ${isSelected ? "is-selected" : ""}`}
+                              onClick={() => {
+                                setSelectedProvider(prov.provider);
+                                setSelectedModel(m);
+                                setModelMenuOpen(false);
+                                if (activeConvId && !ephemeral) {
+                                  void api.setConversationModel(activeConvId, prov.provider, m);
+                                }
+                              }}
+                            >
+                              {m}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             {health?.kairo_healthy && (
               <div className="compact-menu-wrap" onClick={(e) => e.stopPropagation()}>
                 <button
@@ -858,6 +1187,225 @@ export function App() {
       </form>
     </div>
   );
+
+  const ghostyWidget = (ghostyOpen || isStandaloneWidget) && (
+    <section
+      className={`ghosty-float ${isStandaloneWidget ? "ghosty-float--standalone" : ""}`}
+      style={isStandaloneWidget ? undefined : { left: ghostyPos.x, top: ghostyPos.y }}
+      aria-label="Ghosty floating widget"
+    >
+      <div className="ghosty-float__head" onPointerDown={startWidgetDrag}>
+        <div className="ghosty-float__title">
+          <span
+            className="ghosty-dot"
+            style={{
+              color: ghosty?.state === "running" ? "var(--accent)" : "var(--ink-muted)",
+            }}
+            aria-hidden="true"
+          />
+          <span>Ghosty</span>
+          <select
+            aria-label="Ghosty mode"
+            className="select select--ghost"
+            value={ghosty?.mode ?? "dry_run"}
+            onChange={(e) => {
+              const m = e.target.value as GhostyMode;
+              void api.ghostyStart(m, projectId).then(setGhosty);
+            }}
+          >
+            <option value="dry_run">dry-run</option>
+            <option value="guide">guide</option>
+            <option value="live">live</option>
+          </select>
+        </div>
+        <div className="row" style={{ gap: "2px" }}>
+          <button
+            type="button"
+            className="icon-btn icon-btn--ghost"
+            title={ghosty?.state === "paused" ? "Resume Ghosty" : "Pause Ghosty"}
+            aria-label={ghosty?.state === "paused" ? "Resume Ghosty" : "Pause Ghosty"}
+            disabled={ghostyBusy}
+            onClick={() =>
+              ghosty?.state === "paused"
+                ? void api.ghostyResume().then(setGhosty)
+                : void api.ghostyPause().then(setGhosty)
+            }
+          >
+            {ghosty?.state === "paused" ? (
+              <Play size={13} aria-hidden="true" />
+            ) : (
+              <Pause size={13} aria-hidden="true" />
+            )}
+          </button>
+          <button
+            type="button"
+            className="icon-btn icon-btn--ghost"
+            title="Stop active task immediately"
+            aria-label="Stop Ghosty task"
+            disabled={ghostyBusy}
+            onClick={() => void handleGhostyStop()}
+          >
+            <Square size={13} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="icon-btn icon-btn--ghost"
+            title={ghostyMinimized ? "Expand Ghosty" : "Minimize Ghosty"}
+            aria-label={ghostyMinimized ? "Expand Ghosty" : "Minimize Ghosty"}
+            onClick={() => setGhostyMinimized((m) => !m)}
+          >
+            {ghostyMinimized ? (
+              <Maximize2 size={13} aria-hidden="true" />
+            ) : (
+              <Minimize2 size={13} aria-hidden="true" />
+            )}
+          </button>
+          {!isStandaloneWidget && (
+            <button
+              type="button"
+              className="icon-btn icon-btn--ghost"
+              title="Open always-on-top desktop Ghosty window"
+              aria-label="Pop out desktop Ghosty window"
+              onClick={() => void api.ghostyFloat().catch(() => {
+                window.open(
+                  "/?widget=ghosty",
+                  "ghosty_widget",
+                  "popup=yes,width=360,height=210,resizable=yes"
+                );
+              })}
+            >
+              <ExternalLink size={13} aria-hidden="true" />
+            </button>
+          )}
+          {!isStandaloneWidget && (
+            <button
+              type="button"
+              className="icon-btn icon-btn--ghost"
+              title="Exit Ghosty"
+              aria-label="Exit Ghosty"
+              onClick={() => {
+                void api.ghostyExit().then(setGhosty);
+                setGhostyOpen(false);
+              }}
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {!ghostyMinimized && (
+        <>
+          <form className="ghosty-float__form" onSubmit={(e) => void handleGhostyStep(e)}>
+        <input
+          aria-label="Ghosty command"
+          className="input input--compact"
+          style={{ flex: 1, minWidth: 0 }}
+          placeholder={
+            ghostyLive
+              ? "Hands-free live active..."
+              : ghostyRecording
+                ? "Listening... click mic to run"
+                : "open calculator, search fastapi..."
+          }
+          value={ghostyCmd}
+          onChange={(e) => setGhostyCmd(e.target.value)}
+        />
+        <button
+          type="button"
+          className={`icon-btn ${ghostyLive ? "icon-btn--active" : ""}`}
+          aria-label={ghostyLive ? "Stop hands-free live Ghosty" : "Start hands-free live Ghosty"}
+          title={ghostyLive ? "Stop hands-free live" : "Hands-free live session (Kairo VAD)"}
+          disabled={ghostyBusy}
+          onClick={() => void toggleGhostyLive()}
+        >
+          <AudioLines size={14} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className={`icon-btn ${ghostyRecording ? "icon-btn--active" : ""}`}
+          aria-label={ghostyRecording ? "Stop & run Ghosty voice" : "Speak Ghosty command"}
+          title={ghostyRecording ? "Click to finish & run" : "Push-to-talk command"}
+          disabled={ghostyBusy || ghostyLive}
+          onClick={() => void handleGhostyVoice()}
+        >
+          {ghostyRecording ? (
+            <MicOff size={14} aria-hidden="true" />
+          ) : (
+            <Mic size={14} aria-hidden="true" />
+          )}
+        </button>
+        <button
+          type="submit"
+          className="send-btn"
+          aria-label="Run Ghosty command"
+          disabled={ghostyBusy || !ghostyCmd.trim()}
+        >
+          <ArrowUp size={15} aria-hidden="true" />
+        </button>
+      </form>
+
+      <div className="ghosty-float__status">
+        {ghostyHeard && <div>{ghostyHeard}</div>}
+        <div>
+          {ghostyRecording
+            ? `Recording (${Math.round(micRms * 100)}%)...`
+            : ghosty?.summary || ghosty?.last_summary || "Ready"}
+        </div>
+      </div>
+
+      {ghosty?.approval_id && (
+        <div className="row" style={{ gap: "6px" }}>
+          <button
+            type="button"
+            className="btn btn--primary"
+            disabled={ghostyBusy}
+            onClick={() => {
+              const aid = ghosty.approval_id!;
+              setGhostyBusy(true);
+              void api
+                .resolveApproval(aid, "approved")
+                .then(() => {
+                  setGhosty((g) =>
+                    g ? { ...g, approval_id: null, summary: `Approved & executed (${aid}).` } : g
+                  );
+                  return refreshHealthAndCounts();
+                })
+                .catch((err) => setError(err instanceof Error ? err.message : "Approval failed"))
+                .finally(() => setGhostyBusy(false));
+            }}
+          >
+            Approve &amp; Run
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={ghostyBusy}
+            onClick={() => {
+              const aid = ghosty.approval_id!;
+              setGhostyBusy(true);
+              void api
+                .resolveApproval(aid, "rejected")
+                .then(() => {
+                  setGhosty((g) => (g ? { ...g, approval_id: null, summary: `Rejected (${aid}).` } : g));
+                  return refreshHealthAndCounts();
+                })
+                .catch((err) => setError(err instanceof Error ? err.message : "Reject failed"))
+                .finally(() => setGhostyBusy(false));
+            }}
+          >
+            Reject
+          </button>
+        </div>
+      )}
+        </>
+      )}
+    </section>
+  );
+
+  if (isStandaloneWidget) {
+    return ghostyWidget;
+  }
 
   return (
     <div className={`app-shell ${sidebarOpen ? "" : "is-collapsed"}`}>
@@ -1069,6 +1617,25 @@ export function App() {
           </div>
 
           <div className="topbar-right">
+            <button
+              type="button"
+              className={`ghosty-toggle ${ghosty?.state === "running" ? "is-running" : ""}`}
+              aria-pressed={ghosty?.state === "running"}
+              title={
+                ghosty?.state === "running"
+                  ? `Ghosty active (${ghosty.mode}) — click to toggle controls`
+                  : "Start Ghosty live session"
+              }
+              disabled={ghostyBusy}
+              onClick={() => void handleToggleGhosty()}
+            >
+              {ghosty?.state === "running" ? (
+                <span className="ghosty-dot" aria-hidden="true" />
+              ) : (
+                <Monitor size={15} aria-hidden="true" />
+              )}
+              <span>Ghosty</span>
+            </button>
             <button
               type="button"
               className={`icon-btn icon-btn--ghost ${ephemeral ? "icon-btn--active" : ""}`}
@@ -1499,6 +2066,7 @@ export function App() {
         actions={paletteActions}
         onClose={() => setPaletteOpen(false)}
       />
+      {ghostyWidget}
     </div>
   );
 }

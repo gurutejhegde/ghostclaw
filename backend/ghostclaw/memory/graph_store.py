@@ -618,7 +618,12 @@ class IntentionGraphStore:
         return [dict(r) for r in rows]
 
     async def create_conversation(
-        self, *, project_id: str | None = None, title: str = "New conversation"
+        self,
+        *,
+        project_id: str | None = None,
+        title: str = "New conversation",
+        provider: str | None = None,
+        model: str | None = None,
     ) -> dict[str, Any]:
         """Create a persistent conversation thread."""
         conv_id = new_id("conv")
@@ -626,19 +631,43 @@ class IntentionGraphStore:
         clean_title = title.strip()[:80] or "New conversation"
         await self.conn.execute(
             """
-            INSERT INTO conversations (id, project_id, title, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO conversations (
+                id, project_id, title, provider, model, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (conv_id, project_id, clean_title, now, now),
+            (conv_id, project_id, clean_title, provider, model, now, now),
         )
         await self.conn.commit()
         return {
             "id": conv_id,
             "project_id": project_id,
             "title": clean_title,
+            "provider": provider,
+            "model": model,
             "created_at": now,
             "updated_at": now,
         }
+
+    async def get_conversation(self, conversation_id: str) -> dict[str, Any] | None:
+        """Fetch a single conversation record including its selected provider/model."""
+        async with self.conn.execute(
+            "SELECT * FROM conversations WHERE id = ?",
+            (conversation_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def set_conversation_model(
+        self, conversation_id: str, *, provider: str | None, model: str | None
+    ) -> bool:
+        """Persist the user-selected provider and model for a conversation scope."""
+        cur = await self.conn.execute(
+            "UPDATE conversations SET provider = ?, model = ?, updated_at = ? WHERE id = ?",
+            (provider, model, utc_now().isoformat(), conversation_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
 
     async def list_conversations(
         self, *, project_id: str | None = None, limit: int = 50

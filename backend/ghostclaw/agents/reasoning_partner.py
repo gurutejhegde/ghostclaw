@@ -34,10 +34,16 @@ class ReasoningPartnerAgent(BaseAgent):
         statement: str,
         *,
         project_id: str | None = None,
+        history: list[dict[str, str]] | None = None,
     ) -> AgentResult:
         """Critically analyze a proposal or thought against confirmed project context."""
-        context = await self.memory.get_project_context(project_id=project_id, limit=15)
-        confirmed_summary = [f"- {n.title}: {n.content}" for n in context.confirmed]
+        context = await self.memory.retrieve_relevant_context(
+            query=statement, project_id=project_id, limit=12
+        )
+        confirmed_summary = [
+            f"- {n.title}: {n.content[:200]} (source={n.provenance.source_id})"
+            for n in context.confirmed
+        ]
 
         prompt = (
             f"User proposal or thought:\n{statement}\n\n"
@@ -46,7 +52,11 @@ class ReasoningPartnerAgent(BaseAgent):
         )
 
         try:
-            data = await self.llm.complete_json(prompt, system=REASONING_SYSTEM_PROMPT)
+            data = await self.llm.complete_json(
+                prompt,
+                system=REASONING_SYSTEM_PROMPT,
+                messages=(history or [])[-8:] or None,
+            )
         except LLMProviderError:
             data = {
                 "challenges": [
@@ -80,19 +90,20 @@ class ReasoningPartnerAgent(BaseAgent):
             created_ids.append(node.id)
 
         all_challenges = challenges + contradictions
-        parts: list[str] = []
+        # Natural peer prose rather than rigid report headers
+        prose_parts: list[str] = []
         if all_challenges:
-            parts.append("Challenges:\n" + "\n".join(f"- {c}" for c in all_challenges))
+            prose_parts.append(" ".join(all_challenges))
         if recommendation:
-            parts.append(f"Recommendation: {recommendation}")
+            prose_parts.append(recommendation)
         if rationale:
-            parts.append(f"Rationale: {rationale}")
+            prose_parts.append(rationale)
 
         self.working_put("last_analysis", {"challenges": all_challenges, "unknowns": unknowns})
 
         return AgentResult(
             agent_name=self.name,
-            response_text="\n\n".join(parts) or "Analysis complete.",
+            response_text=" ".join(prose_parts) or "Analysis complete.",
             epistemic_status=EpistemicStatus.HYPOTHESIS,
             challenges=all_challenges,
             clarification_questions=unknowns,
@@ -105,6 +116,7 @@ class ReasoningPartnerAgent(BaseAgent):
         thoughts: str,
         *,
         project_id: str | None = None,
+        history: list[dict[str, str]] | None = None,
     ) -> AgentResult:
         """Transform scattered thoughts into structured NEXT_ACTION nodes in the Intention Graph."""
         plan_system = (
@@ -118,6 +130,7 @@ class ReasoningPartnerAgent(BaseAgent):
             data = await self.llm.complete_json(
                 f"Scattered thoughts:\n{thoughts}",
                 system=plan_system,
+                messages=(history or [])[-8:] or None,
             )
             raw_steps = data.get("steps", [])
         except LLMProviderError:

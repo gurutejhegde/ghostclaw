@@ -636,6 +636,7 @@ async def run_voice_turn(
         memory = MemoryAgent(store)
         llm = build_llm_client(cfg)
         orchestrator = CentralOrchestrator(llm=llm, memory=memory)
+        voice_history: list[dict[str, str]] = []
 
         while True:
             audio_bytes: bytes
@@ -689,8 +690,10 @@ async def run_voice_turn(
                 return 0
 
             res = await orchestrator.handle_user_message(
-                transcript, project_id=project_id, mode=mode
+                transcript, project_id=project_id, mode=mode, history=voice_history
             )
+            voice_history.append({"role": "user", "content": transcript})
+            voice_history.append({"role": "assistant", "content": res.reply})
             print(f"ghostclaw [{res.epistemic_status.value}]> {res.reply}")
             if res.approval_ids:
                 print(f"  approve: /approve {res.approval_ids[0]}")
@@ -709,5 +712,213 @@ async def run_voice_turn(
             if not loop or audio_file is not None:
                 return 0
     finally:
+        kairo_proc.stop()
+        await store.close()
+
+
+async def _ghosty_voice_once(
+    *,
+    kairo: KairoVoiceBridge,
+    orchestrator: CentralOrchestrator,
+    project_id: str,
+    record_seconds: int,
+    history: list[dict[str, str]] | None = None,
+) -> bool:
+    """Capture one voice command for Ghosty, route it, and speak the reply."""
+    arecord = shutil.which("arecord")
+    if not arecord:
+        print("[ghosty:voice] `arecord` not found.")
+        return False
+    with tempfile.TemporaryDirectory() as tmpdir:
+        clip = Path(tmpdir) / "ghosty_mic.wav"
+        print(f"[ghosty:voice] Listening for {record_seconds}s... (Ctrl+C to stop)")
+        try:
+            subprocess.run(
+                [
+                    arecord,
+                    "-f",
+                    "S16_LE",
+                    "-r",
+                    "16000",
+                    "-c",
+                    "1",
+                    "-d",
+                    str(record_seconds),
+                    str(clip),
+                ],
+                check=True,
+                capture_output=True,
+            )
+        except KeyboardInterrupt:
+            print("\n[ghosty:voice] Stopped listening.")
+            return False
+        audio_bytes = clip.read_bytes()
+
+    try:
+        transcript = (await kairo.transcribe(audio_bytes)).strip()
+    except KairoBridgeError as exc:
+        print(f"[ghosty:voice] Transcription failed: {exc}")
+        return True
+
+    if not transcript:
+        print("[ghosty:voice] No speech detected.")
+        return True
+
+    print(f"you (ghosty voice)> {transcript}")
+    res = await orchestrator.handle_user_message(
+        transcript, project_id=project_id, mode="auto", history=history
+    )
+    if history is not None:
+        history.append({"role": "user", "content": transcript})
+        history.append({"role": "assistant", "content": res.reply})
+    print(f"ghosty [{res.epistemic_status.value}]> {res.reply}")
+    if res.approval_ids:
+        print(f"  approve: /approve {res.approval_ids[0]}")
+
+    player = shutil.which("pw-play") or shutil.which("aplay")
+    if player and res.reply:
+        try:
+            wav = await kairo.synthesize(res.reply)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                out_wav = Path(tmpdir) / "ghosty_reply.wav"
+                out_wav.write_bytes(wav)
+                subprocess.run([player, str(out_wav)], check=False, capture_output=True)
+        except KairoBridgeError:
+            pass
+
+    return orchestrator.ghosty.state == "running"
+
+
+async def run_ghosty_loop(
+    *,
+    project_id: str = "proj_gc",
+    mode: Literal["dry_run", "guide", "live"] = "dry_run",
+    once: str | None = None,
+    voice: bool = False,
+    record_seconds: int = 5,
+    status_only: bool = False,
+    settings: Settings | None = None,
+) -> int:
+    """Run an interactive Ghosty screen-perception & safe computer-action session."""
+    cfg = settings or get_settings()
+    kairo = KairoVoiceBridge(base_url=cfg.kairo_base_url, enabled=cfg.kairo_enabled)
+    kairo_proc = KairoProcessManager(
+        bridge=kairo, kairo_dir=cfg.kairo_dir, autostart=cfg.kairo_autostart
+    )
+    if voice and cfg.kairo_enabled:
+        await kairo_proc.ensure_running()
+
+    store = IntentionGraphStore(cfg.db_path)
+    await store.initialize()
+    memory = MemoryAgent(store)
+    llm = build_llm_client(cfg)
+    orchestrator = CentralOrchestrator(llm=llm, memory=memory)
+    ghosty_history: list[dict[str, str]] = []
+
+    try:
+        ghosty = orchestrator.ghosty
+        if status_only:
+            st = ghosty.status_dict()
+            print(
+                f"[ghosty] state={st['state']} mode={st['mode']} "
+                f"frames={st['frame_seq']} obs={st['observation_mode']}"
+            )
+            return 0
+
+        start_res = await ghosty.start(mode=mode, project_id=project_id)
+        if not start_res.ok:
+            print(f"[ghosty:error] {start_res.summary}")
+            return 1
+
+        if voice:
+            if not await kairo.health_check():
+                print(
+                    "[ghosty:voice] Kairo is offline. Run with `--with-kairo` or "
+                    "set `GHOSTCLAW_KAIRO_ENABLED=true`."
+                )
+                return 1
+            print(f"[ghosty] {start_res.summary} (voice mode active)")
+            while await _ghosty_voice_once(
+                kairo=kairo,
+                orchestrator=orchestrator,
+                project_id=project_id,
+                record_seconds=record_seconds,
+            ):
+                pass
+            return 0
+
+        if once is not None:
+            res = await orchestrator.handle_user_message(
+                f"ghosty {once}", project_id=project_id, mode="auto"
+            )
+            print(f"[{res.epistemic_status.value}] {res.reply}")
+            if res.approval_ids:
+                print(f"approve: /approve {res.approval_ids[0]}")
+            return 0
+
+        print(f"[ghosty] {start_res.summary}")
+        print(
+            "Commands: scroll down, open <app>, next tab, press <key>, continue, "
+            "explain, /voice, /capture, /mode <dry_run|guide|live>, stop, /exit"
+        )
+
+        while True:
+            try:
+                line = input("\nghosty> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\n[ghosty] Stopped.")
+                break
+
+            if not line:
+                continue
+            low = line.lower()
+            if low in {"/exit", "/quit", "exit", "quit", "stop"}:
+                stop_res = ghosty.stop()
+                print(f"[ghosty] {stop_res.summary}")
+                break
+            if low == "/status":
+                print(f"[ghosty] {ghosty.status_dict()}")
+                continue
+            if low == "/voice":
+                if not await kairo.health_check():
+                    print("[ghosty:voice] Kairo is offline. Launch with `--with-kairo`.")
+                    continue
+                await _ghosty_voice_once(
+                    kairo=kairo,
+                    orchestrator=orchestrator,
+                    project_id=project_id,
+                    record_seconds=record_seconds,
+                    history=ghosty_history,
+                )
+                continue
+            if low == "/capture":
+                frame = ghosty.capture_once()
+                print(
+                    f"[ghosty] Captured {frame.source} frame #{frame.seq} "
+                    f"({frame.width}x{frame.height})"
+                )
+                continue
+            if low.startswith("/mode "):
+                new_m = low.split(maxsplit=1)[1].strip()
+                if new_m in {"dry_run", "guide", "live"}:
+                    ghosty.mode = new_m  # type: ignore[assignment]
+                    print(f"[ghosty] mode={new_m}")
+                else:
+                    print("[ghosty] Valid modes: dry_run, guide, live")
+                continue
+
+            res = await orchestrator.handle_user_message(
+                line, project_id=project_id, mode="auto", history=ghosty_history
+            )
+            ghosty_history.append({"role": "user", "content": line})
+            ghosty_history.append({"role": "assistant", "content": res.reply})
+            print(f"ghosty [{res.epistemic_status.value}]> {res.reply}")
+            if res.clarification_questions:
+                print(f"  clarify: {' | '.join(res.clarification_questions)}")
+            if res.approval_ids:
+                print(f"  approve: /approve {res.approval_ids[0]}")
+        return 0
+    finally:
+        orchestrator.ghosty.stop()
         kairo_proc.stop()
         await store.close()

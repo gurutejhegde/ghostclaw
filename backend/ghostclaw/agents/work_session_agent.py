@@ -41,6 +41,7 @@ class WorkSessionAgent(BaseAgent):
         self,
         *,
         project_id: str | None = None,
+        history: list[dict[str, str]] | None = None,
     ) -> AgentResult:
         """Generate a context-recovery summary for an interrupted work session."""
         bundle = await self.memory.get_project_context(project_id=project_id, limit=15)
@@ -67,6 +68,7 @@ class WorkSessionAgent(BaseAgent):
                     "You are GhostClaw's Work Session Recovery Agent. "
                     "Be concise, factual, and clearly distinguish confirmed state from unknowns."
                 ),
+                messages=(history or [])[-8:] or None,
             )
             summary_text = resp.text.strip()
         except LLMProviderError:

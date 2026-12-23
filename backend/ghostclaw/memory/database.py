@@ -158,6 +158,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
     project_id TEXT,
     title TEXT NOT NULL,
+    provider TEXT,
+    model TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -193,6 +195,13 @@ async def open_db(db_path: Path) -> aiosqlite.Connection:
 async def init_schema(conn: aiosqlite.Connection) -> None:
     """Apply idempotent schema initialization and record schema version."""
     await conn.executescript(SCHEMA_SQL)
+    # Idempotent migrations for existing databases
+    async with conn.execute("PRAGMA table_info(conversations)") as cur:
+        cols = {row[1] for row in await cur.fetchall()}
+    if "provider" not in cols:
+        await conn.execute("ALTER TABLE conversations ADD COLUMN provider TEXT")
+    if "model" not in cols:
+        await conn.execute("ALTER TABLE conversations ADD COLUMN model TEXT")
     await conn.execute(
         """
         INSERT OR IGNORE INTO schema_migrations (version, applied_at)

@@ -52,6 +52,11 @@ class Settings(BaseSettings):
         description="Local path to the Kairo voice project for auto-start.",
     )
 
+    # Optional Metrolist Music MCP Server (note: default port 8765 conflicts with Kairo)
+    metrolist_mcp_url: str | None = None
+    metrolist_mcp_token: str | None = None
+    metrolist_launch_cmd: str | None = None
+
     # Observation safety defaults (explicit opt-in required)
     observation_mode: Literal["simulated", "real"] = "simulated"
     allowed_watch_dirs: list[Path] = Field(default_factory=list)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -14,7 +15,10 @@ from ghostclaw.agents.memory_agent import MemoryAgent
 from ghostclaw.agents.proactive_agent import ProactiveIntelligenceAgent
 from ghostclaw.agents.reasoning_partner import ReasoningPartnerAgent
 from ghostclaw.agents.work_session_agent import WorkSessionAgent
+from ghostclaw.config import get_settings
 from ghostclaw.execution.app_controller import DEFAULT_ALLOWED_APPS
+from ghostclaw.ghosty.commands import match_instant_command
+from ghostclaw.ghosty.service import GhostySessionService, GhostyStepResult
 from ghostclaw.llm.base import LLMClient, LLMProviderError
 from ghostclaw.models.epistemic import ActionTier, EpistemicStatus, NodeType
 from ghostclaw.ppi.engine import PerformanceIntelligenceEngine
@@ -25,11 +29,46 @@ class OrchestratorResponse(BaseModel):
 
     reply: str
     routed_to: list[str] = Field(default_factory=list)
-    epistemic_status: EpistemicStatus = EpistemicStatus.HYPOTHESIS
+    epistemic_status: EpistemicStatus = EpistemicStatus.AGENT_REPORTED
     clarification_questions: list[str] = Field(default_factory=list)
     challenges: list[str] = Field(default_factory=list)
     approval_ids: list[str] = Field(default_factory=list)
     created_node_ids: list[str] = Field(default_factory=list)
+    retrieved_memory_refs: list[dict[str, object]] = Field(default_factory=list)
+    provider: str | None = None
+    model: str | None = None
+
+
+INTENT_CLASSIFIER_SYSTEM_PROMPT = """You classify the user's intent for GhostClaw.
+Choose ONE intent:
+- chat: ordinary conversation, casual choices (e.g. pizza vs tacos), casual hobbies,
+  questions, exploration, thinking out loud, greetings, or general Q&A.
+- correction: the user explicitly corrects, retracts, or replaces a previously decided fact
+  (e.g. "actually we switched to SQLite", "forget Postgres").
+- reason: a serious architectural/project decision where the user explicitly wants critical
+  analysis of trade-offs or risks.
+- plan: explicit request to break thoughts into an ordered action plan.
+- onboard: user is stating a new project, goal, or commitment to track.
+- recover: user is asking where they left off or to resume a prior work session.
+- proactive: user asks what to focus on next or what is pending.
+- connect: user asks to discover/link related ideas across projects.
+- ppi: explicit request for a weekly work review, time allocation, or habit/bottleneck analysis.
+
+Prefer "chat" whenever ambiguous or casual. Do NOT delegate casual remarks.
+Respond ONLY with JSON:
+{"intent": "...", "confidence": 0.0, "needs_memory_update": false, "memory_query": ""}"""
+
+CORRECTION_SYSTEM_PROMPT = """You check whether a user message updates an existing confirmed fact.
+Compare the user message against the confirmed project facts.
+Respond ONLY with JSON:
+{
+  "is_correction": true,
+  "target_node_id": "...",
+  "summary": "short approval summary",
+  "proposed_title": "new title",
+  "proposed_content": "new content",
+  "rationale": "why this updates the confirmed fact"
+}"""
 
 
 GHOSTCLAW_CHAT_SYSTEM_PROMPT = """# GhostClaw — Conversational Personality
@@ -87,6 +126,12 @@ class CentralOrchestrator:
         self.execution = ExecutionAgent(llm=llm, memory=memory)
         self.idea_connector = IdeaConnector(llm=llm, memory=memory)
         self.ppi = PerformanceIntelligenceEngine(memory=memory, llm=llm)
+        self.ghosty = GhostySessionService(
+            memory=memory,
+            execution=self.execution,
+            llm=llm,
+            observation_mode=get_settings().observation_mode,
+        )
         self.recent_activity: list[dict[str, object]] = []
 
     def _log_turn(
@@ -151,35 +196,185 @@ class CentralOrchestrator:
     ) -> Literal[
         "onboard", "reason", "recover", "proactive", "plan", "connect", "ppi", "execute", "chat"
     ]:
+        """Deterministic fast-path only for explicit action commands or unambiguous prefixes."""
         if CentralOrchestrator._parse_action_intent(message) is not None:
             return "execute"
-        lower = message.lower()
-        if any(k in lower for k in ("make a plan", "action plan", "turn this into steps", "plan:")):
+        lower = message.strip().lower()
+        if lower.startswith(("plan:", "make a plan", "action plan:")):
             return "plan"
-        if any(
-            k in lower
-            for k in (
-                "weekly review",
-                "performance review",
-                "time allocation",
-                "procrastinat",
-                "bottleneck",
-                "habit",
-                "how am i doing",
-            )
-        ):
-            return "ppi"
-        if any(k in lower for k in ("recover", "resume", "working on", "left off", "unfinished")):
-            return "recover"
-        if any(k in lower for k in ("connect ideas", "link ideas", "related ideas", "connections")):
+        if lower.startswith(("connect ideas", "link ideas")):
             return "connect"
-        if any(k in lower for k in ("should i", "let's use", "decide", "trade-off", "compare")):
-            return "reason"
-        if any(k in lower for k in ("my goal", "i am building", "onboard", "i want to learn")):
-            return "onboard"
-        if any(k in lower for k in ("what next", "nudge", "proactive", "anything pending")):
-            return "proactive"
+        if any(k in lower for k in ("weekly review", "performance review", "time allocation")):
+            return "ppi"
         return "chat"
+
+    async def _classify_intent(
+        self,
+        message: str,
+        *,
+        llm: LLMClient,
+        history: list[dict[str, str]] | None = None,
+    ) -> dict[str, object]:
+        """Model-based intent interpretation for ambiguous natural-language requests."""
+        allowed = {
+            "chat", "correction", "reason", "plan", "onboard",
+            "recover", "proactive", "connect", "ppi",
+        }
+        try:
+            data = await llm.complete_json(
+                f"User message: {message}",
+                system=INTENT_CLASSIFIER_SYSTEM_PROMPT,
+                messages=(history or [])[-4:] or None,
+                max_tokens=160,
+            )
+        except LLMProviderError:
+            return {
+                "intent": "chat",
+                "confidence": 0.0,
+                "needs_memory_update": False,
+                "memory_query": "",
+            }
+        raw_intent = str(data.get("intent", "chat")).strip().lower()
+        try:
+            confidence = float(data.get("confidence", 0.0))
+        except (TypeError, ValueError):
+            confidence = 0.0
+        if raw_intent not in allowed or confidence < 0.65:
+            raw_intent = "chat"
+        return {
+            "intent": raw_intent,
+            "confidence": confidence,
+            "needs_memory_update": bool(data.get("needs_memory_update", False)),
+            "memory_query": str(data.get("memory_query", "")).strip(),
+        }
+
+    @staticmethod
+    def _format_memory_context(bundle) -> str:
+        """Format retrieved memory with content, epistemic status, provenance, and recency."""
+        sections: list[str] = []
+
+        def _fmt_node(n) -> str:
+            snippet = n.content.strip().replace("\n", " ")[:180]
+            date = n.provenance.updated_at.date().isoformat()
+            src = f"{n.provenance.source_type}:{n.provenance.source_id}"
+            body = f" — {snippet}" if snippet else ""
+            return f"- [{n.epistemic_status.value} | {src} | {date}] {n.title}{body}"
+
+        if bundle.confirmed:
+            sections.append(
+                "Confirmed facts/decisions (current project):\n"
+                + "\n".join(_fmt_node(n) for n in bundle.confirmed[:8])
+            )
+        if bundle.observed:
+            sections.append(
+                "Observed context (current project):\n"
+                + "\n".join(_fmt_node(n) for n in bundle.observed[:5])
+            )
+        if bundle.unknowns:
+            sections.append(
+                "Open unknowns:\n"
+                + "\n".join(_fmt_node(n) for n in bundle.unknowns[:4])
+            )
+        if bundle.cross_project:
+            cp_lines = [
+                f"- [project={n.project_id or 'global'} | {n.epistemic_status.value}] "
+                f"{n.title}: {n.content.strip()[:140]}"
+                for n in bundle.cross_project[:3]
+            ]
+            sections.append(
+                "Related items from other projects (explicitly separate):\n"
+                + "\n".join(cp_lines)
+            )
+        if bundle.edges:
+            edge_lines = [
+                f"- {e.source_node_id} --{e.edge_type.value}--> {e.target_node_id}"
+                + (f" ({e.rationale[:80]})" if e.rationale else "")
+                for e in bundle.edges[:6]
+            ]
+            sections.append("Graph relationships:\n" + "\n".join(edge_lines))
+        if bundle.latest_session and (
+            bundle.latest_session.active_intention or bundle.latest_session.open_tasks
+        ):
+            s = bundle.latest_session
+            sections.append(
+                f"Latest session checkpoint: intention='{s.active_intention}', "
+                f"open_tasks={s.open_tasks[:4]}"
+            )
+        return "\n\n".join(sections)
+
+    async def _propose_memory_correction(
+        self,
+        message: str,
+        *,
+        project_id: str | None,
+        query_hint: str,
+        llm: LLMClient,
+    ) -> OrchestratorResponse | None:
+        """Queue an approval proposal when the user corrects a confirmed fact."""
+        search_q = f"{query_hint} {message}".strip()
+        bundle = await self.memory.retrieve_relevant_context(
+            query=search_q,
+            project_id=project_id,
+            limit=8,
+            include_cross_project=False,
+        )
+        confirmed = bundle.confirmed
+        if not confirmed:
+            return None
+
+        facts_text = "\n".join(
+            f"- id={n.id} | title={n.title} | content={n.content[:180]}"
+            for n in confirmed[:6]
+        )
+        try:
+            data = await llm.complete_json(
+                f"User message: {message}\n\nExisting confirmed facts:\n{facts_text}",
+                system=CORRECTION_SYSTEM_PROMPT,
+                max_tokens=220,
+            )
+        except LLMProviderError:
+            return None
+
+        if not data.get("is_correction"):
+            return None
+
+        valid_ids = {n.id for n in confirmed}
+        target_id = str(data.get("target_node_id", "")).strip()
+        if target_id not in valid_ids:
+            target_id = confirmed[0].id
+        target_node = next(n for n in confirmed if n.id == target_id)
+        summary = str(data.get("summary", "")).strip() or (
+            f"Update '{target_node.title}' based on: {message[:80]}"
+        )
+        proposed_title = str(data.get("proposed_title", "")).strip() or target_node.title
+        proposed_content = str(data.get("proposed_content", "")).strip() or message.strip()
+        rationale = str(data.get("rationale", "")).strip()
+
+        approval = await self.memory.propose_consequential_update(
+            proposed_by="orchestrator",
+            summary=summary,
+            target_type="update_fact",
+            target_id=target_node.id,
+            payload={
+                "title": proposed_title,
+                "content": proposed_content,
+                "rationale": rationale,
+                "previous_title": target_node.title,
+                "project_id": project_id,
+            },
+            action_tier=ActionTier.USER_CONFIRMED,
+        )
+        reply = (
+            f"Got it — I won't silently overwrite your confirmed note "
+            f"\"{target_node.title}\". I queued an update for your approval: {summary}."
+        )
+        return OrchestratorResponse(
+            reply=reply,
+            routed_to=["orchestrator", "memory_agent"],
+            epistemic_status=EpistemicStatus.AGENT_REPORTED,
+            approval_ids=[approval.id],
+            retrieved_memory_refs=bundle.memory_refs,
+        )
 
     @staticmethod
     def _from_agent_result(result: AgentResult) -> OrchestratorResponse:
@@ -193,12 +388,101 @@ class CentralOrchestrator:
             created_node_ids=result.created_node_ids,
         )
 
+    _GHOSTY_WAKE_RE = re.compile(
+        r"^\s*(?:hey\s+)?ghosty(?:\s*[,:\-]\s*|\s+|$)(.*)$", re.I
+    )
+    _GHOSTY_FOLLOWUP_RE = re.compile(
+        r"^(?:do\s+it|do\s+that|start\s+this|continue|go\s+ahead|stop|cancel|"
+        r"explain(?:\s+what\s+you(?:'re|\s+are)\s+doing)?|what\s+are\s+you\s+doing|"
+        r"again|a\s+little\s+more|one\s+more\s+page)$",
+        re.I,
+    )
+
+    def _ghosty_step_to_response(self, step: GhostyStepResult) -> OrchestratorResponse:
+        clarifications = [step.clarification_question] if step.clarification_question else []
+        approvals = [step.approval_id] if step.approval_id else []
+        return OrchestratorResponse(
+            reply=step.summary,
+            routed_to=["orchestrator", "ghosty"],
+            epistemic_status=step.epistemic_status,
+            clarification_questions=clarifications,
+            approval_ids=approvals,
+        )
+
+    async def _maybe_handle_ghosty(
+        self, message: str, *, project_id: str | None
+    ) -> OrchestratorResponse | None:
+        """Detect `Ghosty` activation word or active-session follow-up and route cleanly."""
+        trimmed = message.strip()
+        wake_match = self._GHOSTY_WAKE_RE.match(trimmed)
+        session_active = self.ghosty.state == "running" or bool(
+            self.memory.working.get("ghosty", "active", False)
+        )
+
+        if wake_match:
+            body = wake_match.group(1).strip()
+        elif session_active and (
+            self._GHOSTY_FOLLOWUP_RE.match(trimmed)
+            or match_instant_command(trimmed) is not None
+            or len(self.ghosty._split_compound_steps(trimmed)) > 1
+        ):
+            body = trimmed
+        else:
+            return None
+
+        low = body.lower().rstrip(".!?")
+        if not low:
+            self.memory.working.put("ghosty", "active", True, ttl_seconds=1800)
+            return OrchestratorResponse(
+                reply=(
+                    "Ghosty is listening. What would you like me to start, "
+                    "explain, or do on screen?"
+                ),
+                routed_to=["orchestrator", "ghosty"],
+                epistemic_status=EpistemicStatus.UNKNOWN,
+                clarification_questions=["What action should Ghosty perform?"],
+            )
+
+        if low in {"pause", "pause this", "hold on"}:
+            return self._ghosty_step_to_response(self.ghosty.pause())
+
+        if low in {"resume", "unpause"}:
+            self.memory.working.put("ghosty", "active", True, ttl_seconds=1800)
+            return self._ghosty_step_to_response(await self.ghosty.resume())
+
+        if low in {"stop", "cancel", "stop this"}:
+            self.memory.working.put("ghosty", "active", False)
+            return self._ghosty_step_to_response(self.ghosty.stop())
+
+        if low in {"quit", "exit", "exit ghosty"}:
+            self.memory.working.put("ghosty", "active", False)
+            return self._ghosty_step_to_response(self.ghosty.exit_session())
+
+        if low in {"start", "start this", "begin"}:
+            self.memory.working.put("ghosty", "active", True, ttl_seconds=1800)
+            return self._ghosty_step_to_response(await self.ghosty.start(project_id=project_id))
+
+        if "explain" in low or "what are you doing" in low or low == "status":
+            return self._ghosty_step_to_response(self.ghosty.explain())
+
+        if low in {"continue", "do it", "do that", "go ahead"}:
+            self.memory.working.put("ghosty", "active", True, ttl_seconds=1800)
+            return self._ghosty_step_to_response(await self.ghosty.continue_session())
+
+        self.memory.working.put("ghosty", "active", True, ttl_seconds=1800)
+        return self._ghosty_step_to_response(
+            await self.ghosty.step(body, project_id=project_id)
+        )
+
     async def handle_user_message(
         self,
         message: str,
         *,
         project_id: str | None = None,
         history: list[dict[str, str]] | None = None,
+        llm: LLMClient | None = None,
+        provider_name: str | None = None,
+        model_name: str | None = None,
         mode: Literal[
             "auto",
             "onboard",
@@ -213,8 +497,52 @@ class CentralOrchestrator:
         ] = "auto",
     ) -> OrchestratorResponse:
         """Route a user request to the appropriate specialist(s) and synthesize a response."""
-        selected = self._select_mode(message) if mode == "auto" else mode
+        active_llm = llm or self.llm
+
+        ghosty_res = await self._maybe_handle_ghosty(message, project_id=project_id)
+        if ghosty_res is not None:
+            ghosty_res.provider = provider_name
+            ghosty_res.model = model_name
+            self._log_turn(
+                mode="ghosty",
+                routed_to=ghosty_res.routed_to,
+                status=ghosty_res.epistemic_status,
+                summary=ghosty_res.reply,
+            )
+            return ghosty_res
+
+        intent_meta: dict[str, object] = {"memory_query": "", "needs_memory_update": False}
+        if mode == "auto":
+            fast = self._select_mode(message)
+            if fast != "chat":
+                selected = fast
+            else:
+                intent_meta = await self._classify_intent(
+                    message, llm=active_llm, history=history
+                )
+                selected = str(intent_meta["intent"])
+        else:
+            selected = mode
+
         res: OrchestratorResponse
+
+        if selected == "correction" or intent_meta.get("needs_memory_update"):
+            corr_res = await self._propose_memory_correction(
+                message,
+                project_id=project_id,
+                query_hint=str(intent_meta.get("memory_query", "")),
+                llm=active_llm,
+            )
+            if corr_res is not None:
+                corr_res.provider = provider_name
+                corr_res.model = model_name
+                self._log_turn(
+                    mode="correction",
+                    routed_to=corr_res.routed_to,
+                    status=corr_res.epistemic_status,
+                    summary=corr_res.reply,
+                )
+                return corr_res
 
         if selected == "execute":
             parsed = self._parse_action_intent(message)
@@ -228,6 +556,8 @@ class CentralOrchestrator:
                         action_tier=ActionTier.EXPLICITLY_AUTHORIZED,
                     )
                 )
+                res.provider = provider_name
+                res.model = model_name
                 self._log_turn(
                     mode=selected,
                     routed_to=res.routed_to,
@@ -236,129 +566,174 @@ class CentralOrchestrator:
                 )
                 return res
 
-        if selected == "onboard":
-            onboard_res = self._from_agent_result(
-                await self.intent_discovery.onboard_step(message, project_id=project_id)
-            )
-            local_res = await self.proactive.suggest_local_resources(message, limit=4)
-            if local_res.response_text:
-                onboard_res.reply = f"{onboard_res.reply}\n\n{local_res.response_text}"
-                onboard_res.routed_to.append(self.proactive.name)
-            self._log_turn(
-                mode=selected,
-                routed_to=onboard_res.routed_to,
-                status=onboard_res.epistemic_status,
-                summary=onboard_res.reply,
-            )
-            return onboard_res
-        if selected == "reason":
-            res = self._from_agent_result(
-                await self.reasoning_partner.analyze(message, project_id=project_id)
-            )
-            self._log_turn(
-                mode=selected,
-                routed_to=res.routed_to,
-                status=res.epistemic_status,
-                summary=res.reply,
-            )
-            return res
-        if selected == "recover":
-            res = self._from_agent_result(
-                await self.work_session.summarize_for_recovery(project_id=project_id)
-            )
-            self._log_turn(
-                mode=selected,
-                routed_to=res.routed_to,
-                status=res.epistemic_status,
-                summary=res.reply,
-            )
-            return res
-        if selected == "proactive":
-            res = self._from_agent_result(
-                await self.proactive.evaluate(project_id=project_id)
-            )
-            self._log_turn(
-                mode=selected,
-                routed_to=res.routed_to,
-                status=res.epistemic_status,
-                summary=res.reply,
-            )
-            return res
-        if selected == "plan":
-            res = self._from_agent_result(
-                await self.reasoning_partner.build_action_plan(message, project_id=project_id)
-            )
-            self._log_turn(
-                mode=selected,
-                routed_to=res.routed_to,
-                status=res.epistemic_status,
-                summary=res.reply,
-            )
-            return res
-        if selected == "connect":
-            res = self._from_agent_result(
-                await self.idea_connector.connect_ideas(project_id=project_id)
-            )
-            self._log_turn(
-                mode=selected,
-                routed_to=res.routed_to,
-                status=res.epistemic_status,
-                summary=res.reply,
-            )
-            return res
-        if selected == "ppi":
-            review = await self.ppi.generate_weekly_review(project_id=project_id)
-            res = OrchestratorResponse(
-                reply=review.narrative_summary,
-                routed_to=["ppi_engine"],
-                epistemic_status=review.epistemic_status,
-                clarification_questions=review.clarification_questions,
-            )
-            self._log_turn(
-                mode=selected,
-                routed_to=res.routed_to,
-                status=res.epistemic_status,
-                summary=res.reply,
-            )
-            return res
+        # Use the active user-selected LLM for any specialist called on this turn
+        prev_llm = {
+            "id": self.intent_discovery.llm,
+            "rp": self.reasoning_partner.llm,
+            "ws": self.work_session.llm,
+        }
+        if llm is not None:
+            self.intent_discovery.llm = active_llm
+            self.reasoning_partner.llm = active_llm
+            self.work_session.llm = active_llm
 
-        # General contextual chat grounded in Intention Graph + recent conversation
-        context = await self.memory.get_project_context(project_id=project_id, limit=10)
-        confirmed = [n.title for n in context.confirmed]
-        unknowns = [n.title for n in context.unknowns]
-        history_lines: list[str] = []
-        for turn in (history or [])[-8:]:
-            role_label = "User" if turn.get("role") == "user" else "GhostClaw"
-            content = str(turn.get("content", "")).strip()
-            if content:
-                history_lines.append(f"{role_label}: {content[:400]}")
-        history_block = "\n".join(history_lines)
+        try:
+            if selected == "onboard":
+                onboard_res = self._from_agent_result(
+                    await self.intent_discovery.onboard_step(
+                        message, project_id=project_id, history=history
+                    )
+                )
+                local_res = await self.proactive.suggest_local_resources(message, limit=4)
+                if local_res.response_text:
+                    onboard_res.reply = f"{onboard_res.reply}\n\n{local_res.response_text}"
+                    onboard_res.routed_to.append(self.proactive.name)
+                onboard_res.provider = provider_name
+                onboard_res.model = model_name
+                self._log_turn(
+                    mode=selected,
+                    routed_to=onboard_res.routed_to,
+                    status=onboard_res.epistemic_status,
+                    summary=onboard_res.reply,
+                )
+                return onboard_res
+            if selected == "reason":
+                res = self._from_agent_result(
+                    await self.reasoning_partner.analyze(
+                        message, project_id=project_id, history=history
+                    )
+                )
+                res.provider = provider_name
+                res.model = model_name
+                self._log_turn(
+                    mode=selected,
+                    routed_to=res.routed_to,
+                    status=res.epistemic_status,
+                    summary=res.reply,
+                )
+                return res
+            if selected == "recover":
+                res = self._from_agent_result(
+                    await self.work_session.summarize_for_recovery(
+                        project_id=project_id, history=history
+                    )
+                )
+                res.provider = provider_name
+                res.model = model_name
+                self._log_turn(
+                    mode=selected,
+                    routed_to=res.routed_to,
+                    status=res.epistemic_status,
+                    summary=res.reply,
+                )
+                return res
+            if selected == "proactive":
+                res = self._from_agent_result(
+                    await self.proactive.evaluate(project_id=project_id, history=history)
+                )
+                res.provider = provider_name
+                res.model = model_name
+                self._log_turn(
+                    mode=selected,
+                    routed_to=res.routed_to,
+                    status=res.epistemic_status,
+                    summary=res.reply,
+                )
+                return res
+            if selected == "plan":
+                res = self._from_agent_result(
+                    await self.reasoning_partner.build_action_plan(
+                        message, project_id=project_id, history=history
+                    )
+                )
+                res.provider = provider_name
+                res.model = model_name
+                self._log_turn(
+                    mode=selected,
+                    routed_to=res.routed_to,
+                    status=res.epistemic_status,
+                    summary=res.reply,
+                )
+                return res
+            if selected == "connect":
+                res = self._from_agent_result(
+                    await self.idea_connector.connect_ideas(project_id=project_id)
+                )
+                res.provider = provider_name
+                res.model = model_name
+                self._log_turn(
+                    mode=selected,
+                    routed_to=res.routed_to,
+                    status=res.epistemic_status,
+                    summary=res.reply,
+                )
+                return res
+            if selected == "ppi":
+                review = await self.ppi.generate_weekly_review(project_id=project_id)
+                res = OrchestratorResponse(
+                    reply=review.narrative_summary,
+                    routed_to=["ppi_engine"],
+                    epistemic_status=review.epistemic_status,
+                    clarification_questions=review.clarification_questions,
+                    provider=provider_name,
+                    model=model_name,
+                )
+                self._log_turn(
+                    mode=selected,
+                    routed_to=res.routed_to,
+                    status=res.epistemic_status,
+                    summary=res.reply,
+                )
+                return res
+        finally:
+            if llm is not None:
+                self.intent_discovery.llm = prev_llm["id"]
+                self.reasoning_partner.llm = prev_llm["rp"]
+                self.work_session.llm = prev_llm["ws"]
 
+        # General contextual chat grounded in FTS5 + graph + labeled cross-project memory
+        mem_query = f"{intent_meta.get('memory_query', '')} {message}".strip()
+        context = await self.memory.retrieve_relevant_context(
+            query=mem_query,
+            project_id=project_id,
+            limit=12,
+            include_cross_project=True,
+        )
+        context_block = self._format_memory_context(context)
         prompt_parts = []
-        if history_block:
-            prompt_parts.append(f"Recent conversation:\n{history_block}")
-        if confirmed:
-            prompt_parts.append(f"Confirmed project context: {confirmed}")
-        if unknowns:
-            prompt_parts.append(f"Open unknowns: {unknowns}")
+        if context_block:
+            prompt_parts.append(f"Retrieved memory context:\n{context_block}")
         prompt_parts.append(f"User: {message}")
         prompt = "\n\n".join(prompt_parts)
+        multi_turn = (history or [])[-12:] or None
+
+        used_provider = provider_name
+        used_model = model_name
         try:
-            resp = await self.llm.complete(
+            resp = await active_llm.complete(
                 prompt,
                 system=GHOSTCLAW_CHAT_SYSTEM_PROMPT,
+                messages=multi_turn,
+                temperature=0.6,
             )
             reply_text = resp.text.strip()
+            used_provider = resp.provider
+            used_model = resp.model
         except LLMProviderError as exc:
+            confirmed_titles = [n.title for n in context.confirmed[:5]]
             reply_text = (
-                f"LLM error ({exc}). Known confirmed items for this scope: {confirmed or 'none'}."
+                f"LLM error ({exc}). Known confirmed items for this scope: "
+                f"{confirmed_titles or 'none'}."
             )
 
         res = OrchestratorResponse(
             reply=reply_text,
             routed_to=["orchestrator", "memory_agent"],
-            epistemic_status=EpistemicStatus.HYPOTHESIS,
+            epistemic_status=EpistemicStatus.AGENT_REPORTED,
             clarification_questions=[],
+            retrieved_memory_refs=context.memory_refs,
+            provider=used_provider,
+            model=used_model,
         )
         self._log_turn(
             mode="chat",

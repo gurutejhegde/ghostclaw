@@ -28,6 +28,11 @@ from ghostclaw.agents.orchestrator import CentralOrchestrator, OrchestratorRespo
 from ghostclaw.config import Settings, get_settings
 from ghostclaw.execution.manifest import CommandManifest, NotesManager
 from ghostclaw.llm import LLMClient, build_llm_client
+from ghostclaw.llm.base import (
+    LLMProviderError,
+    build_llm_client_for,
+    default_model_for_provider,
+)
 from ghostclaw.memory.graph_store import IntentionGraphStore
 from ghostclaw.models.epistemic import (
     ApprovalStatus,
@@ -64,6 +69,8 @@ class ChatRequest(BaseModel):
     ] = "auto"
     conversation_id: str | None = None
     ephemeral: bool = False
+    provider: Literal["ollama", "gemini_free", "openai_compatible", "mock"] | None = None
+    model: str | None = None
 
 
 class ChatResponse(OrchestratorResponse):
@@ -74,6 +81,13 @@ class ChatResponse(OrchestratorResponse):
 class CreateConversationRequest(BaseModel):
     project_id: str | None = None
     title: str = "New conversation"
+    provider: Literal["ollama", "gemini_free", "openai_compatible", "mock"] | None = None
+    model: str | None = None
+
+
+class UpdateConversationModelRequest(BaseModel):
+    provider: Literal["ollama", "gemini_free", "openai_compatible", "mock"]
+    model: str
 
 
 class PpiActivityRequest(BaseModel):
@@ -102,6 +116,17 @@ class ReadUrlRequest(BaseModel):
     project_id: str | None = None
 
 
+class GhostyStartRequest(BaseModel):
+    mode: Literal["dry_run", "guide", "live"] = "dry_run"
+    project_id: str | None = None
+
+
+class GhostyStepRequest(BaseModel):
+    instruction: str
+    mode: Literal["dry_run", "guide", "live"] | None = None
+    project_id: str | None = None
+
+
 class ApprovalDecisionRequest(BaseModel):
     decision: Literal["approved", "rejected"]
 
@@ -122,7 +147,7 @@ class SimulateObservationRequest(BaseModel):
 
 class SynthesizeRequest(BaseModel):
     text: str
-    voice: str = "hinglish_warm_female"
+    voice: str = "emma"
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -137,6 +162,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         permissions = PermissionManager(store)
         llm = build_llm_client(cfg)
         orchestrator = CentralOrchestrator(llm=llm, memory=memory)
+        orchestrator.ghosty.observation_mode = cfg.observation_mode
         kairo = KairoVoiceBridge(
             base_url=cfg.kairo_base_url,
             enabled=cfg.kairo_enabled,
@@ -216,20 +242,118 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "automation_paused": st.orchestrator.execution.automation_paused,
         }
 
+    @app.get("/models")
+    async def list_available_models(req: Request) -> dict[str, Any]:
+        """Discover available models across configured providers without silent fallbacks."""
+        st = _state(req)
+        cfg = st.settings
+        providers: list[dict[str, Any]] = []
+
+        # Ollama (local, discover via /api/tags)
+        ollama_client = build_llm_client_for(cfg, provider="ollama")
+        ollama_models = await ollama_client.list_models()  # type: ignore[attr-defined]
+        providers.append({
+            "provider": "ollama",
+            "label": "Ollama (Local)",
+            "configured": True,
+            "default_model": cfg.ollama_model,
+            "models": ollama_models or [cfg.ollama_model],
+            "discovered": bool(ollama_models),
+        })
+
+        # Gemini Free Tier (requires user API key)
+        gemini_configured = bool(cfg.gemini_api_key)
+        gemini_models: list[str] = []
+        if gemini_configured:
+            gemini_client = build_llm_client_for(cfg, provider="gemini_free")
+            gemini_models = await gemini_client.list_models()  # type: ignore[attr-defined]
+        providers.append({
+            "provider": "gemini_free",
+            "label": "Gemini",
+            "configured": gemini_configured,
+            "default_model": cfg.gemini_model,
+            "models": gemini_models or [cfg.gemini_model],
+            "discovered": bool(gemini_models),
+        })
+
+        # OpenAI-compatible endpoint
+        oai_configured = bool(cfg.openai_compatible_base_url)
+        oai_models: list[str] = []
+        if oai_configured and cfg.openai_compatible_api_key:
+            oai_client = build_llm_client_for(cfg, provider="openai_compatible")
+            oai_models = await oai_client.list_models()  # type: ignore[attr-defined]
+        providers.append({
+            "provider": "openai_compatible",
+            "label": "OpenAI-compatible",
+            "configured": bool(oai_configured and cfg.openai_compatible_api_key),
+            "default_model": cfg.openai_compatible_model,
+            "models": oai_models or [cfg.openai_compatible_model],
+            "discovered": bool(oai_models),
+        })
+
+        if cfg.llm_provider == "mock":
+            providers.append({
+                "provider": "mock",
+                "label": "Mock (Offline Test)",
+                "configured": True,
+                "default_model": "mock-1",
+                "models": ["mock-1"],
+                "discovered": True,
+            })
+
+        return {
+            "default_provider": cfg.llm_provider,
+            "default_model": default_model_for_provider(cfg, cfg.llm_provider),
+            "providers": providers,
+        }
+
     @app.post("/chat", response_model=ChatResponse)
     async def chat(body: ChatRequest, req: Request) -> ChatResponse:
         st = _state(req)
         prior_history: list[dict[str, str]] = []
+        conv_record: dict[str, Any] | None = None
         if not body.ephemeral and body.conversation_id:
+            conv_record = await st.store.get_conversation(body.conversation_id)
             prior_msgs = await st.store.get_conversation_messages(body.conversation_id)
             prior_history = [
                 {"role": str(m["role"]), "content": str(m["content"])}
                 for m in prior_msgs
             ]
+
+        # Explicit user selection > conversation scope > configured default.
+        # Never silently switch providers/models on failure.
+        selected_provider = (
+            body.provider
+            or (conv_record.get("provider") if conv_record else None)
+            or st.settings.llm_provider
+        )
+        selected_model = (
+            body.model
+            or (conv_record.get("model") if conv_record else None)
+            or default_model_for_provider(st.settings, selected_provider)
+        )
+        uses_override = (
+            selected_provider != st.settings.llm_provider
+            or selected_model != default_model_for_provider(st.settings, selected_provider)
+        )
+        override_llm: LLMClient | None = None
+        if uses_override:
+            try:
+                override_llm = build_llm_client_for(
+                    st.settings,
+                    provider=selected_provider,
+                    model=selected_model,
+                )
+            except LLMProviderError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         res = await st.orchestrator.handle_user_message(
             body.message,
             project_id=body.project_id,
             history=prior_history,
+            llm=override_llm,
+            provider_name=selected_provider,
+            model_name=selected_model,
             mode=body.mode,
         )
         conv_id: str | None = None
@@ -239,8 +363,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 created = await st.store.create_conversation(
                     project_id=body.project_id,
                     title=body.message.strip()[:60] or "New conversation",
+                    provider=selected_provider,
+                    model=selected_model,
                 )
                 conv_id = created["id"]
+            elif body.provider or body.model:
+                await st.store.set_conversation_model(
+                    conv_id, provider=selected_provider, model=selected_model
+                )
             await st.store.append_message(
                 conversation_id=conv_id,
                 role="user",
@@ -268,9 +398,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body: CreateConversationRequest, req: Request
     ) -> dict[str, Any]:
         st = _state(req)
+        provider = body.provider or st.settings.llm_provider
+        model = body.model or default_model_for_provider(st.settings, provider)
         return await st.store.create_conversation(
-            project_id=body.project_id, title=body.title
+            project_id=body.project_id,
+            title=body.title,
+            provider=provider,
+            model=model,
         )
+
+    @app.patch("/conversations/{conversation_id}/model")
+    async def set_conversation_model(
+        conversation_id: str, body: UpdateConversationModelRequest, req: Request
+    ) -> dict[str, Any]:
+        st = _state(req)
+        updated = await st.store.set_conversation_model(
+            conversation_id, provider=body.provider, model=body.model
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        return {"updated": True, "provider": body.provider, "model": body.model}
 
     @app.get("/conversations/{conversation_id}/messages")
     async def get_conversation_messages(
@@ -449,6 +596,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         )
                     except (PermissionError, FileNotFoundError, ValueError) as exc:
                         raise HTTPException(status_code=400, detail=str(exc)) from exc
+                elif resolved.target_type == "ghosty_command":
+                    from ghostclaw.ghosty.commands import GhostyCommand
+
+                    cmd = GhostyCommand(
+                        verb=str(resolved.payload.get("verb", "")),
+                        args=dict(resolved.payload.get("args", {})),
+                        raw=str(resolved.payload.get("raw", "")),
+                    )
+                    from ghostclaw.ghosty.desktop_driver import execute_linux_command
+
+                    outcome = execute_linux_command(
+                        cmd, st.orchestrator.ghosty.last_snapshot
+                    )
+                    await st.store.record_audit_log(
+                        action_type=f"ghosty_{cmd.verb}",
+                        target=cmd.raw,
+                        command=[cmd.verb],
+                        ok=outcome.ok,
+                        detail=outcome.message,
+                        approval_id=resolved.id,
+                    )
             else:
                 resolved = await st.memory.reject_approval(approval_id)
         except KeyError as exc:
@@ -636,8 +804,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def voice_realtime_ws(
         websocket: WebSocket,
         project_id: str | None = None,
-        voice: str = "hinglish_warm_female",
+        voice: str = "emma",
         language_mode: str = "hinglish",
+        target: Literal["chat", "ghosty"] = "chat",
+        ghosty_mode: Literal["dry_run", "guide", "live"] = "live",
     ) -> None:
         """Full-duplex voice relay: browser PCM16 <-> Kairo WS /v1/realtime <-> Orchestrator."""
         import asyncio
@@ -684,21 +854,63 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         if ev.get("type") == "stt.final":
                             transcript = str(ev.get("data", {}).get("text", "")).strip()
                             if transcript:
-                                orch_res = await st.orchestrator.handle_user_message(
-                                    transcript, project_id=project_id, mode="auto"
-                                )
-                                await websocket.send_json(
-                                    {
-                                        "type": "ghostclaw.reply",
-                                        "data": orch_res.model_dump(mode="json"),
+                                if target == "ghosty":
+                                    from ghostclaw.ghosty.narrator import sanitize_for_speech
+
+                                    low = transcript.lower().rstrip(".!?")
+                                    if low in {"pause", "hold on"}:
+                                        g_res = st.orchestrator.ghosty.pause()
+                                    elif low in {"resume", "unpause"}:
+                                        g_res = await st.orchestrator.ghosty.resume()
+                                    elif low in {"stop", "stop listening", "cancel"}:
+                                        g_res = st.orchestrator.ghosty.stop()
+                                        st.memory.working.put("ghosty", "active", False)
+                                    elif low in {"quit", "exit", "exit ghosty"}:
+                                        g_res = st.orchestrator.ghosty.exit_session()
+                                        st.memory.working.put("ghosty", "active", False)
+                                    elif "explain" in low or "what are you doing" in low:
+                                        g_res = st.orchestrator.ghosty.explain()
+                                    elif low in {"continue", "do it", "do that"}:
+                                        g_res = await st.orchestrator.ghosty.continue_session()
+                                    else:
+                                        st.memory.working.put(
+                                            "ghosty", "active", True, ttl_seconds=1800
+                                        )
+                                        g_res = await st.orchestrator.ghosty.step(
+                                            transcript,
+                                            mode=ghosty_mode,
+                                            project_id=project_id,
+                                        )
+                                    payload = {
+                                        "ok": g_res.ok,
+                                        "summary": g_res.summary,
+                                        "command": g_res.command,
+                                        "approval_id": g_res.approval_id,
+                                        **st.orchestrator.ghosty.status_dict(),
                                     }
-                                )
-                                if orch_res.reply:
+                                    await websocket.send_json(
+                                        {"type": "ghosty.result", "data": payload}
+                                    )
+                                    reply_speech = (
+                                        g_res.speech_text or sanitize_for_speech(g_res.summary)
+                                    )
+                                else:
+                                    orch_res = await st.orchestrator.handle_user_message(
+                                        transcript, project_id=project_id, mode="auto"
+                                    )
+                                    await websocket.send_json(
+                                        {
+                                            "type": "ghostclaw.reply",
+                                            "data": orch_res.model_dump(mode="json"),
+                                        }
+                                    )
+                                    reply_speech = orch_res.reply
+                                if reply_speech:
                                     await kairo_ws.send(
                                         json.dumps(
                                             {
                                                 "type": "tts.synthesize",
-                                                "data": {"text": orch_res.reply, "final": True},
+                                                "data": {"text": reply_speech, "final": True},
                                             }
                                         )
                                     )
@@ -717,6 +929,127 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await websocket.send_json({"type": "error", "detail": str(exc)})
             except Exception:
                 pass
+
+    @app.get("/ghosty/state")
+    async def ghosty_state(req: Request) -> dict[str, Any]:
+        return _state(req).orchestrator.ghosty.status_dict()
+
+    @app.get("/ghosty/doctor")
+    async def ghosty_doctor(req: Request) -> dict[str, Any]:
+        from ghostclaw.ghosty.doctor import diagnose_ghosty_env
+
+        return diagnose_ghosty_env(display=_state(req).orchestrator.ghosty.display)
+
+    @app.post("/ghosty/start")
+    async def ghosty_start(body: GhostyStartRequest, req: Request) -> dict[str, Any]:
+        st = _state(req)
+        res = await st.orchestrator.ghosty.start(mode=body.mode, project_id=body.project_id)
+        st.memory.working.put("ghosty", "active", res.ok, ttl_seconds=1800)
+        return {
+            "ok": res.ok,
+            "summary": res.summary,
+            "error": res.error,
+            **st.orchestrator.ghosty.status_dict(),
+        }
+
+    @app.post("/ghosty/step")
+    async def ghosty_step(body: GhostyStepRequest, req: Request) -> dict[str, Any]:
+        st = _state(req)
+        res = await st.orchestrator.ghosty.step(
+            body.instruction, mode=body.mode, project_id=body.project_id
+        )
+        return {
+            "ok": res.ok,
+            "summary": res.summary,
+            "command": res.command,
+            "approval_id": res.approval_id,
+            "needs_clarification": res.needs_clarification,
+            "clarification_question": res.clarification_question,
+            "error": res.error,
+            **st.orchestrator.ghosty.status_dict(),
+        }
+
+    @app.post("/ghosty/capture")
+    async def ghosty_capture(req: Request) -> dict[str, Any]:
+        st = _state(req)
+        try:
+            frame = st.orchestrator.ghosty.capture_once()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "frame": {
+                "seq": frame.seq,
+                "width": frame.width,
+                "height": frame.height,
+                "changed": frame.changed,
+                "diff_score": frame.diff_score,
+                "source": frame.source,
+            },
+            **st.orchestrator.ghosty.status_dict(),
+        }
+
+    @app.post("/ghosty/stop")
+    async def ghosty_stop(req: Request) -> dict[str, Any]:
+        st = _state(req)
+        res = st.orchestrator.ghosty.stop()
+        st.memory.working.put("ghosty", "active", False)
+        return {
+            "ok": res.ok,
+            "summary": res.summary,
+            "speech_text": res.speech_text,
+            **st.orchestrator.ghosty.status_dict(),
+        }
+
+    @app.post("/ghosty/pause")
+    async def ghosty_pause(req: Request) -> dict[str, Any]:
+        st = _state(req)
+        res = st.orchestrator.ghosty.pause()
+        return {
+            "ok": res.ok,
+            "summary": res.summary,
+            "speech_text": res.speech_text,
+            **st.orchestrator.ghosty.status_dict(),
+        }
+
+    @app.post("/ghosty/resume")
+    async def ghosty_resume(req: Request) -> dict[str, Any]:
+        st = _state(req)
+        res = await st.orchestrator.ghosty.resume()
+        st.memory.working.put("ghosty", "active", True, ttl_seconds=1800)
+        return {
+            "ok": res.ok,
+            "summary": res.summary,
+            "speech_text": res.speech_text,
+            **st.orchestrator.ghosty.status_dict(),
+        }
+
+    @app.post("/ghosty/exit")
+    async def ghosty_exit(req: Request) -> dict[str, Any]:
+        st = _state(req)
+        res = st.orchestrator.ghosty.exit_session()
+        st.memory.working.put("ghosty", "active", False)
+        return {
+            "ok": res.ok,
+            "summary": res.summary,
+            "speech_text": res.speech_text,
+            **st.orchestrator.ghosty.status_dict(),
+        }
+
+    @app.post("/ghosty/float")
+    async def ghosty_launch_float(req: Request) -> dict[str, Any]:
+        import subprocess
+        import sys
+
+        st = _state(req)
+        base_url = f"http://{st.settings.host}:{st.settings.port}"
+        subprocess.Popen(
+            [sys.executable, "-m", "ghostclaw.ghosty.floating_ui", "--server-url", base_url],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return {"ok": True, "summary": "Launched floating Ghosty desktop window."}
 
     if dist_dir.is_dir():
         app.mount("/", StaticFiles(directory=dist_dir, html=True), name="frontend")

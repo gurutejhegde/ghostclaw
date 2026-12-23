@@ -32,7 +32,38 @@ class ProjectContextBundle(BaseModel):
     agent_reported: list[GraphNode] = Field(default_factory=list)
     hypotheses: list[GraphNode] = Field(default_factory=list)
     unknowns: list[GraphNode] = Field(default_factory=list)
+    cross_project: list[GraphNode] = Field(default_factory=list)
+    edges: list[GraphEdge] = Field(default_factory=list)
+    memory_refs: list[dict[str, Any]] = Field(default_factory=list)
     latest_session: WorkSessionCheckpoint | None = None
+
+
+_RETRIEVAL_STOPWORDS = frozenset({
+    "the", "and", "for", "that", "this", "with", "from", "have", "what", "when",
+    "where", "which", "about", "your", "our", "are", "was", "were", "will", "would",
+    "should", "could", "can", "did", "does", "not", "but", "into", "just", "like",
+    "also", "very", "more", "some", "any", "all", "back", "still", "tell", "remind",
+    "think", "thinking", "half", "want", "need", "know", "how", "why", "who",
+})
+
+
+def _query_terms(text: str) -> str:
+    """Extract meaningful search keywords from natural-language input for FTS5."""
+    import re
+
+    tokens = [
+        tok
+        for tok in re.findall(r"[A-Za-z0-9_]{3,}", text.lower())
+        if tok not in _RETRIEVAL_STOPWORDS
+    ]
+    # Deduplicate preserving order
+    seen: set[str] = set()
+    kept: list[str] = []
+    for tok in tokens:
+        if tok not in seen:
+            seen.add(tok)
+            kept.append(tok)
+    return " ".join(kept[:10])
 
 
 class MemoryAgent:
@@ -187,6 +218,23 @@ class MemoryAgent:
                 lifecycle_state=lifecycle,
                 user_confirmed=True,
             )
+        elif resolved.target_type == "update_fact" and resolved.target_id:
+            existing = await self.store.get_node(resolved.target_id)
+            merged_meta = {
+                **(existing.metadata if existing else {}),
+                "approved_from": resolved.id,
+                "proposed_by": resolved.proposed_by,
+                "previous_title": existing.title if existing else None,
+            }
+            await self.store.update_node(
+                resolved.target_id,
+                title=payload.get("title"),
+                content=payload.get("content"),
+                epistemic_status=EpistemicStatus.CONFIRMED,
+                confidence=1.0,
+                metadata=merged_meta,
+                user_confirmed=True,
+            )
         elif resolved.target_type == "create_decision":
             await self.record_user_fact(
                 node_type=NodeType.DECISION,
@@ -211,6 +259,122 @@ class MemoryAgent:
     ) -> WorkSessionCheckpoint | None:
         """Retrieve the latest work-session checkpoint for context recovery."""
         return await self.store.get_latest_work_session(project_id=project_id)
+
+    async def retrieve_relevant_context(
+        self,
+        *,
+        query: str,
+        project_id: str | None = None,
+        limit: int = 12,
+        include_cross_project: bool = True,
+        cross_project_limit: int = 3,
+    ) -> ProjectContextBundle:
+        """Hybrid retrieval combining FTS5 relevance, recency, 1-hop edges, and cross-project hits.
+
+        Preserves strict project privacy boundaries: work_sessions from other projects
+        are never returned, and cross-project nodes are separated and labeled by project_id.
+        """
+        bundle = ProjectContextBundle(
+            project_id=project_id,
+            latest_session=await self.store.get_latest_work_session(project_id=project_id),
+        )
+        seen_ids: set[str] = set()
+        fts_query = _query_terms(query)
+        reasons: dict[str, str] = {}
+        ordered_nodes: list[GraphNode] = []
+
+        def _add(node: GraphNode, reason: str) -> None:
+            if node.id in seen_ids:
+                return
+            seen_ids.add(node.id)
+            reasons[node.id] = reason
+            ordered_nodes.append(node)
+
+        # 1. Exact AND FTS5 hits in current project, then broader OR fallback
+        if fts_query:
+            exact = await self.store.search(fts_query, project_id=project_id, limit=limit)
+            for node in exact:
+                _add(node, "fts_match")
+            if len(ordered_nodes) < max(3, limit // 2):
+                broad = await self.store.search(
+                    fts_query, project_id=project_id, limit=limit, match_any=True
+                )
+                for node in broad:
+                    _add(node, "fts_match")
+
+        # 2. Recent confirmed decisions/intentions/projects in current scope
+        recent_confirmed = await self.store.list_nodes(
+            project_id=project_id,
+            epistemic_status=EpistemicStatus.CONFIRMED,
+            limit=max(4, limit // 2),
+        )
+        for node in recent_confirmed:
+            if len(ordered_nodes) >= limit:
+                break
+            _add(node, "recent_confirmed")
+
+        # 3. 1-hop graph neighbors for the top 3 matched project nodes
+        collected_edges: dict[str, GraphEdge] = {}
+        for seed in list(ordered_nodes[:3]):
+            neighbors, edges = await self.store.get_neighbors(
+                seed.id, hops=1, project_id=project_id
+            )
+            for edge in edges:
+                collected_edges[edge.id] = edge
+            for nb in neighbors:
+                if len(ordered_nodes) < limit + 3:
+                    _add(nb, "graph_neighbor")
+        bundle.edges = list(collected_edges.values())
+
+        # 4. Partition in-project nodes by epistemic status
+        for node in ordered_nodes:
+            if node.epistemic_status == EpistemicStatus.CONFIRMED:
+                bundle.confirmed.append(node)
+            elif node.epistemic_status == EpistemicStatus.OBSERVED:
+                bundle.observed.append(node)
+            elif node.epistemic_status == EpistemicStatus.AGENT_REPORTED:
+                bundle.agent_reported.append(node)
+            elif node.epistemic_status == EpistemicStatus.HYPOTHESIS:
+                bundle.hypotheses.append(node)
+            elif node.epistemic_status == EpistemicStatus.UNKNOWN:
+                bundle.unknowns.append(node)
+
+        # 5. Strictly scoped cross-project matches (no work_sessions, labeled by project_id)
+        if include_cross_project and project_id is not None and fts_query:
+            all_hits = await self.store.search(
+                fts_query, project_id=None, limit=cross_project_limit + 6, match_any=True
+            )
+            for node in all_hits:
+                if node.project_id == project_id or node.id in seen_ids:
+                    continue
+                if node.node_type == NodeType.WORK_SESSION:
+                    continue
+                if node.epistemic_status not in {
+                    EpistemicStatus.CONFIRMED,
+                    EpistemicStatus.OBSERVED,
+                }:
+                    continue
+                bundle.cross_project.append(node)
+                seen_ids.add(node.id)
+                reasons[node.id] = "cross_project"
+                if len(bundle.cross_project) >= cross_project_limit:
+                    break
+
+        # 6. Structured memory references for trace/evaluation transparency
+        for node in [*ordered_nodes, *bundle.cross_project]:
+            bundle.memory_refs.append({
+                "id": node.id,
+                "title": node.title,
+                "project_id": node.project_id,
+                "node_type": node.node_type.value,
+                "epistemic_status": node.epistemic_status.value,
+                "source_type": node.provenance.source_type,
+                "source_id": node.provenance.source_id,
+                "confidence": node.confidence,
+                "updated_at": node.provenance.updated_at.isoformat(),
+                "match_reason": reasons.get(node.id, "context"),
+            })
+        return bundle
 
     async def get_project_context(
         self,

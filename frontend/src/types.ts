@@ -36,6 +36,23 @@ export interface HealthStatus {
   automation_paused: boolean;
 }
 
+export type LlmProviderName = "ollama" | "gemini_free" | "openai_compatible" | "mock";
+
+export interface ProviderModelInfo {
+  provider: LlmProviderName;
+  label: string;
+  configured: boolean;
+  default_model: string;
+  models: string[];
+  discovered: boolean;
+}
+
+export interface ModelsDiscoveryResponse {
+  default_provider: LlmProviderName;
+  default_model: string;
+  providers: ProviderModelInfo[];
+}
+
 export interface OrchestratorResponse {
   reply: string;
   routed_to: string[];
@@ -44,6 +61,9 @@ export interface OrchestratorResponse {
   challenges: string[];
   approval_ids: string[];
   created_node_ids: string[];
+  retrieved_memory_refs?: Record<string, unknown>[];
+  provider?: string | null;
+  model?: string | null;
   conversation_id?: string | null;
   ephemeral?: boolean;
 }
@@ -52,6 +72,8 @@ export interface ConversationSummary {
   id: string;
   project_id: string | null;
   title: string;
+  provider?: string | null;
+  model?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -63,6 +85,25 @@ export interface StoredMessage {
   content: string;
   meta: Partial<OrchestratorResponse>;
   created_at: string;
+}
+
+export type GhostyMode = "dry_run" | "guide" | "live";
+
+export interface GhostyStatus {
+  state: "idle" | "running" | "paused" | "stopped" | "error";
+  mode: GhostyMode;
+  project_id: string;
+  observation_mode: "simulated" | "real";
+  automation_paused: boolean;
+  frame_seq: number;
+  frame_changes: number;
+  last_command: string | null;
+  last_summary: string;
+  last_error: string | null;
+  ok?: boolean;
+  summary?: string;
+  error?: string | null;
+  approval_id?: string | null;
 }
 
 export interface GraphNode {

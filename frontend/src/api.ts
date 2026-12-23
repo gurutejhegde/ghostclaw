@@ -4,10 +4,14 @@ import type {
   ChatMode,
   ConversationSummary,
   EpistemicStatus,
+  GhostyMode,
+  GhostyStatus,
   GraphEdge,
   GraphNode,
   HealthStatus,
+  LlmProviderName,
   LocalMatch,
+  ModelsDiscoveryResponse,
   NoteSummary,
   OrchestratorResponse,
   PermissionGrant,
@@ -44,12 +48,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   health: () => request<HealthStatus>("/health"),
+  listModels: () => request<ModelsDiscoveryResponse>("/models"),
   chat: (
     message: string,
     projectId: string | undefined,
     mode: ChatMode,
     conversationId?: string | null,
-    ephemeral = false
+    ephemeral = false,
+    provider?: LlmProviderName | null,
+    model?: string | null
   ) =>
     request<OrchestratorResponse>("/chat", {
       method: "POST",
@@ -59,8 +66,22 @@ export const api = {
         mode,
         conversation_id: conversationId || null,
         ephemeral,
+        provider: provider || null,
+        model: model || null,
       }),
     }),
+  setConversationModel: (
+    conversationId: string,
+    provider: LlmProviderName,
+    model: string
+  ) =>
+    request<{ updated: boolean; provider: string; model: string }>(
+      `/conversations/${encodeURIComponent(conversationId)}/model`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ provider, model }),
+      }
+    ),
   listConversations: (projectId?: string) => {
     const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
     return request<ConversationSummary[]>(`/conversations${qs}`);
@@ -169,10 +190,15 @@ export const api = {
     request<{ automation_paused: boolean }>("/automation/resume", { method: "POST" }),
   activity: () => request<ActivityFeed>("/activity"),
   voiceVoices: () => request<{ name?: string; id?: string; label?: string }[]>("/voice/voices"),
-  voiceWsUrl: (projectId: string | undefined, voice: string) => {
+  voiceWsUrl: (
+    projectId: string | undefined,
+    voice: string,
+    target: "chat" | "ghosty" = "chat",
+    ghostyMode: GhostyMode = "live"
+  ) => {
     const httpBase = API_BASE || window.location.origin;
     const wsBase = httpBase.replace(/^http/, "ws");
-    const params = new URLSearchParams({ voice });
+    const params = new URLSearchParams({ voice, target, ghosty_mode: ghostyMode });
     if (projectId) params.set("project_id", projectId);
     return `${wsBase}/ws/voice?${params.toString()}`;
   },
@@ -199,4 +225,21 @@ export const api = {
     }
     return await resp.blob();
   },
+  ghostyState: () => request<GhostyStatus>("/ghosty/state"),
+  ghostyStart: (mode: GhostyMode = "dry_run", projectId?: string) =>
+    request<GhostyStatus>("/ghosty/start", {
+      method: "POST",
+      body: JSON.stringify({ mode, project_id: projectId || null }),
+    }),
+  ghostyStep: (instruction: string, mode?: GhostyMode, projectId?: string) =>
+    request<GhostyStatus>("/ghosty/step", {
+      method: "POST",
+      body: JSON.stringify({ instruction, mode: mode || null, project_id: projectId || null }),
+    }),
+  ghostyCapture: () => request<GhostyStatus>("/ghosty/capture", { method: "POST" }),
+  ghostyStop: () => request<GhostyStatus>("/ghosty/stop", { method: "POST" }),
+  ghostyPause: () => request<GhostyStatus>("/ghosty/pause", { method: "POST" }),
+  ghostyResume: () => request<GhostyStatus>("/ghosty/resume", { method: "POST" }),
+  ghostyExit: () => request<GhostyStatus>("/ghosty/exit", { method: "POST" }),
+  ghostyFloat: () => request<{ ok: boolean; summary: string }>("/ghosty/float", { method: "POST" }),
 };

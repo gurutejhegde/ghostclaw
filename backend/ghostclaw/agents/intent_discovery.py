@@ -43,12 +43,14 @@ class IntentDiscoveryAgent(BaseAgent):
         user_message: str,
         *,
         project_id: str | None = None,
+        history: list[dict[str, str]] | None = None,
     ) -> AgentResult:
         """Process a user onboarding turn, recording confirmed facts and asking 1-2 follow-ups."""
         try:
             data = await self.llm.complete_json(
                 f"User onboarding statement:\n{user_message}",
                 system=ONBOARDING_SYSTEM_PROMPT,
+                messages=(history or [])[-8:] or None,
             )
         except LLMProviderError:
             data = {

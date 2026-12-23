@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -23,6 +24,11 @@ DEFAULT_ALLOWED_APPS: frozenset[str] = frozenset(
     {
         "firefox",
         "chromium",
+        "google-chrome",
+        "chrome",
+        "calculator",
+        "gnome-calculator",
+        "kcalc",
         "code",
         "codium",
         "gnome-terminal",
@@ -30,8 +36,73 @@ DEFAULT_ALLOWED_APPS: frozenset[str] = frozenset(
         "nautilus",
         "vlc",
         "obsidian",
+        "metrolist",
     }
 )
+
+APP_BINARY_ALIASES: dict[str, tuple[str, ...]] = {
+    "chrome": ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"),
+    "chromium": ("chromium", "chromium-browser"),
+    "calculator": ("gnome-calculator", "kcalc", "galculator"),
+    "metrolist": ("metrolist", "Metrolist", "metrolist-desktop"),
+}
+
+_DESKTOP_FIELD_CODES = frozenset(
+    {"%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%i", "%c", "%k", "@@u", "@@"}
+)
+
+
+def _desktop_dirs() -> list[Path]:
+    return [
+        Path.home() / ".local" / "share" / "applications",
+        Path.home() / ".local" / "share" / "flatpak" / "exports" / "share" / "applications",
+        Path("/var/lib/flatpak/exports/share/applications"),
+        Path("/usr/local/share/applications"),
+        Path("/usr/share/applications"),
+    ]
+
+
+def find_desktop_app_exec(
+    app_name: str, *, search_dirs: list[Path] | None = None
+) -> list[str] | None:
+    """Resolve an installed Linux .desktop entry's Exec command safely (no shell=True)."""
+    target = app_name.strip().lower()
+    if not target:
+        return None
+    for base in search_dirs if search_dirs is not None else _desktop_dirs():
+        if not base.is_dir():
+            continue
+        for entry in sorted(base.glob("*.desktop")):
+            stem_low = entry.stem.lower()
+            try:
+                content = entry.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            name_val = ""
+            exec_val = ""
+            in_main = False
+            for line in content.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("["):
+                    in_main = stripped == "[Desktop Entry]"
+                    continue
+                if not in_main:
+                    continue
+                if stripped.startswith("Name=") and not name_val:
+                    name_val = stripped.split("=", 1)[1].strip().lower()
+                elif stripped.startswith("Exec=") and not exec_val:
+                    exec_val = stripped.split("=", 1)[1].strip()
+            if not exec_val:
+                continue
+            if target == name_val or target == stem_low or target in name_val or target in stem_low:
+                try:
+                    tokens = shlex.split(exec_val)
+                except ValueError:
+                    continue
+                argv = [tok for tok in tokens if tok not in _DESKTOP_FIELD_CODES]
+                if argv:
+                    return argv
+    return None
 
 
 @dataclass
@@ -65,14 +136,25 @@ class AppController:
             )
 
         binary = shutil.which(clean_name)
-        cmd = [binary or clean_name, *(args or [])]
+        if not binary and clean_name in APP_BINARY_ALIASES:
+            for candidate in APP_BINARY_ALIASES[clean_name]:
+                binary = shutil.which(candidate)
+                if binary:
+                    break
+        desktop_argv = None if binary else find_desktop_app_exec(clean_name)
+        if desktop_argv is not None:
+            cmd = [*desktop_argv, *(args or [])]
+        else:
+            cmd = [binary or clean_name, *(args or [])]
         if dry_run:
             return ControlResult(
                 ok=True, command=cmd, message=f"[dry-run] Would launch {clean_name}"
             )
 
-        if not binary:
-            raise FileNotFoundError(f"Application binary '{clean_name}' not found on PATH.")
+        if not binary and desktop_argv is None:
+            raise FileNotFoundError(
+                f"Application '{clean_name}' not found on PATH or in .desktop entries."
+            )
 
         subprocess.Popen(
             cmd,

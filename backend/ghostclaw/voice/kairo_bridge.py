@@ -83,7 +83,7 @@ class KairoVoiceBridge:
         self,
         text: str,
         *,
-        voice: str = "hinglish_warm_female",
+        voice: str = "emma",
     ) -> bytes:
         """Synthesize speech using Kairo's /v1/audio/speech endpoint."""
         if not self.enabled:
@@ -99,11 +99,23 @@ class KairoVoiceBridge:
             raise KairoBridgeError("Cannot synthesize empty text.")
         try:
             async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                target_voice = voice
+                if voice.lower() == "emma":
+                    voices = await self.list_voices()
+                    for item in voices:
+                        vid = str(item.get("id") or "")
+                        vname = str(item.get("name") or item.get("label") or "")
+                        if "emma" in vid.lower() or "emma" in vname.lower():
+                            target_voice = vid or target_voice
+                            break
                 resp = await client.post(
                     f"{self.base_url}/v1/audio/speech",
-                    json={"input": clean_text, "voice": voice, "response_format": "wav"},
+                    json={"input": clean_text, "voice": target_voice, "response_format": "wav"},
                 )
-                if resp.status_code == 500 and voice != "hinglish_warm_female":
+                if (
+                    resp.status_code in {400, 404, 422, 500}
+                    and target_voice != "hinglish_warm_female"
+                ):
                     resp = await client.post(
                         f"{self.base_url}/v1/audio/speech",
                         json={

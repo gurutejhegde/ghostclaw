@@ -19,6 +19,27 @@ async def orchestrator(tmp_path: Path) -> CentralOrchestrator:
     memory = MemoryAgent(store)
 
     def responder(prompt: str, system: str) -> str:
+        if "classify the user's intent" in system.lower():
+            if "microservices" in prompt.lower():
+                return json.dumps({
+                    "intent": "reason",
+                    "confidence": 0.9,
+                    "needs_memory_update": False,
+                    "memory_query": "GhostClaw architecture",
+                })
+            if "resume" in prompt.lower() or "working on" in prompt.lower():
+                return json.dumps({
+                    "intent": "recover",
+                    "confidence": 0.92,
+                    "needs_memory_update": False,
+                    "memory_query": "open tasks checkpoint",
+                })
+            return json.dumps({
+                "intent": "chat",
+                "confidence": 0.85,
+                "needs_memory_update": False,
+                "memory_query": "",
+            })
         if "onboarding" in prompt.lower():
             return json.dumps(
                 {

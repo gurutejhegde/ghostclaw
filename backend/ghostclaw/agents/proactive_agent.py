@@ -38,8 +38,14 @@ class ProactiveIntelligenceAgent(BaseAgent):
             metadata={"matches": [m.model_dump(mode="json") for m in matches]},
         )
 
-    async def evaluate(self, *, project_id: str | None = None) -> AgentResult:
+    async def evaluate(
+        self,
+        *,
+        project_id: str | None = None,
+        history: list[dict[str, str]] | None = None,
+    ) -> AgentResult:
         """Identify useful nudges without redefining user priorities."""
+        del history  # accepted for consistent multi-turn specialist interface
         bundle = await self.memory.get_project_context(project_id=project_id, limit=25)
         suggestions: list[str] = []
 
