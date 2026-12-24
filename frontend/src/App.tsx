@@ -19,16 +19,15 @@ import {
   Moon,
   MoreHorizontal,
   PanelLeft,
+  Network,
   Pause,
-  PauseCircle,
+  PawPrint,
   Pencil,
   Pin,
   PinOff,
   Play,
-  PlayCircle,
   Plus,
   RotateCcw,
-  Shield,
   Square,
   Sun,
   Trash2,
@@ -44,7 +43,9 @@ import {
   encodeWav16k,
   startPcm16Capture,
 } from "./audio/pcmAudio";
+import { AgentArchitectureView } from "./components/AgentArchitectureView";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
+import { WorkspaceHubView } from "./components/WorkspaceHubView";
 import { EpistemicBadge } from "./components/EpistemicBadge";
 import { playMeowChime } from "./components/GhostCat";
 import { IntentionGraphView } from "./components/IntentionGraphView";
@@ -72,13 +73,14 @@ import type {
   WeeklyReviewReport,
 } from "./types";
 
-type Tab = "chat" | "graph" | "recovery" | "notes" | "approvals";
+type Tab = "chat" | "graph" | "agents" | "workspace" | "recovery" | "notes";
 type Theme = "dark" | "light";
 
 interface ChatEntry {
   role: "user" | "assistant";
   text: string;
   meta?: OrchestratorResponse;
+  animate?: boolean;
 }
 
 const MODE_OPTIONS: { value: ChatMode; label: string }[] = [
@@ -140,7 +142,7 @@ export function App() {
   ]);
   const [selectedVoice, setSelectedVoice] = useState("emma");
   const [resolvedInline, setResolvedInline] = useState<Record<string, "approved" | "rejected">>({});
-  const [activityFeed, setActivityFeed] = useState<ActivityFeed>({ turns: [], audit: [] });
+  const [, setActivityFeed] = useState<ActivityFeed>({ turns: [], audit: [] });
   const captureRef = useRef<PcmCaptureHandle | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const playerRef = useRef<Pcm24kPlayer | null>(null);
@@ -199,9 +201,7 @@ export function App() {
   const [selectedNote, setSelectedNote] = useState<{ name: string; content: string } | null>(null);
   const [matches, setMatches] = useState<LocalMatch[]>([]);
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
-  const [permissions, setPermissions] = useState<PermissionGrant[]>([]);
-  const [newScopeType, setNewScopeType] = useState("watch_dir");
-  const [newScopeValue, setNewScopeValue] = useState("");
+  const [, setPermissions] = useState<PermissionGrant[]>([]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -258,8 +258,8 @@ export function App() {
     );
   }
 
-  const pendingApprovals = useMemo(
-    () => approvals.filter((a) => a.status === "pending").length,
+  const pendingApprovalList = useMemo(
+    () => approvals.filter((a) => a.status === "pending"),
     [approvals]
   );
 
@@ -473,7 +473,6 @@ export function App() {
     if (tab === "graph") void refreshGraph();
     if (tab === "recovery") void refreshRecoveryAndPpi();
     if (tab === "notes") void refreshNotes();
-    if (tab === "approvals") void refreshApprovals();
   }, [tab, projectId, epFilter]);
 
   async function sendMessage(text: string) {
@@ -497,7 +496,10 @@ export function App() {
         setActiveConvId(res.conversation_id);
         void refreshConversations(false);
       }
-      setMessages((prev) => [...prev, { role: "assistant", text: res.reply, meta: res }]);
+      setMessages((prev) => [
+        ...prev,
+        { role: "assistant", text: res.reply, meta: res, animate: true },
+      ]);
       if (res.created_node_ids.length > 0) pulseWriting();
       if (autoSpeak && health?.kairo_healthy && res.reply) {
         void handleSpeak(res.reply, messages.length + 1);
@@ -579,7 +581,10 @@ export function App() {
         } else if (msg.type === "ghostclaw.reply" && msg.data) {
           const meta = msg.data as unknown as OrchestratorResponse;
           setSending(false);
-          setMessages((prev) => [...prev, { role: "assistant", text: meta.reply, meta }]);
+          setMessages((prev) => [
+            ...prev,
+            { role: "assistant", text: meta.reply, meta, animate: true },
+          ]);
           void refreshHealthAndCounts();
         }
       } catch {
@@ -684,7 +689,10 @@ export function App() {
         setActiveConvId(res.conversation_id);
         void refreshConversations(false);
       }
-      setMessages((prev) => [...prev, { role: "assistant", text: res.reply, meta: res }]);
+      setMessages((prev) => [
+        ...prev,
+        { role: "assistant", text: res.reply, meta: res, animate: true },
+      ]);
       if (res.created_node_ids.length > 0) pulseWriting();
       await refreshHealthAndCounts();
     } catch (err) {
@@ -912,9 +920,10 @@ export function App() {
     },
     { id: "tab-chat", label: "Go to Chat", hint: "View", run: () => setTab("chat") },
     { id: "tab-graph", label: "Go to Intention Graph", hint: "View", run: () => setTab("graph") },
+    { id: "tab-agents", label: "Go to Agent Architecture", hint: "View", run: () => setTab("agents") },
+    { id: "tab-workspace", label: "Go to Workspace (Dirs / Routines / OS)", hint: "View", run: () => setTab("workspace") },
     { id: "tab-recovery", label: "Go to Recovery & PPI", hint: "View", run: () => setTab("recovery") },
     { id: "tab-notes", label: "Go to Notes & Discovery", hint: "View", run: () => setTab("notes") },
-    { id: "tab-approvals", label: "Go to Approvals", hint: "View", run: () => setTab("approvals") },
     {
       id: "toggle-pause",
       label: health?.automation_paused ? "Resume Automation" : "Pause Automation",
@@ -1176,11 +1185,16 @@ export function App() {
             </button>
             <button
               type="submit"
-              className="send-btn"
-              aria-label="Send message"
+              className={`send-btn ${sending ? "is-thinking" : ""}`}
+              aria-label={sending ? "GhostClaw is thinking" : "Send message"}
+              title={sending ? "Thinking..." : "Send message"}
               disabled={sending || !input.trim()}
             >
-              <ArrowUp size={16} aria-hidden="true" />
+              {sending ? (
+                <PawPrint size={16} className="paw-thinking-icon" aria-hidden="true" />
+              ) : (
+                <ArrowUp size={16} aria-hidden="true" />
+              )}
             </button>
           </div>
         </div>
@@ -1466,6 +1480,26 @@ export function App() {
           </button>
           <button
             type="button"
+            className={`nav-item ${tab === "agents" ? "is-active" : ""}`}
+            onClick={() => setTab("agents")}
+          >
+            <span className="nav-item-label">
+              <Network size={15} aria-hidden="true" />
+              Agents
+            </span>
+          </button>
+          <button
+            type="button"
+            className={`nav-item ${tab === "workspace" ? "is-active" : ""}`}
+            onClick={() => setTab("workspace")}
+          >
+            <span className="nav-item-label">
+              <Monitor size={15} aria-hidden="true" />
+              Workspace
+            </span>
+          </button>
+          <button
+            type="button"
             className={`nav-item ${tab === "recovery" ? "is-active" : ""}`}
             onClick={() => setTab("recovery")}
           >
@@ -1483,17 +1517,6 @@ export function App() {
               <Compass size={15} aria-hidden="true" />
               Notes &amp; Discovery
             </span>
-          </button>
-          <button
-            type="button"
-            className={`nav-item ${tab === "approvals" ? "is-active" : ""}`}
-            onClick={() => setTab("approvals")}
-          >
-            <span className="nav-item-label">
-              <Shield size={15} aria-hidden="true" />
-              Approvals
-            </span>
-            {pendingApprovals > 0 && <span className="nav-badge">{pendingApprovals}</span>}
           </button>
         </nav>
 
@@ -1701,7 +1724,7 @@ export function App() {
                               {m.meta && <EpistemicBadge status={m.meta.epistemic_status} />}
                             </span>
                           </div>
-                          <MarkdownText text={m.text} />
+                          <MarkdownText text={m.text} animate={Boolean(m.animate)} />
                           <div className="msg-assistant__footer">
                             <button
                               type="button"
@@ -1776,10 +1799,62 @@ export function App() {
                         </article>
                       )
                     )}
+                    {sending && (
+                      <div className="thinking-bubble" role="status" aria-live="polite">
+                        <PawPrint
+                          size={14}
+                          className="paw-thinking-icon"
+                          style={{ color: "var(--accent)" }}
+                          aria-hidden="true"
+                        />
+                        <span>Thinking</span>
+                        <span className="thinking-dots" aria-hidden="true">
+                          <span />
+                          <span />
+                          <span />
+                        </span>
+                      </div>
+                    )}
                     <div ref={messagesEndRef} />
                   </div>
                 </div>
-                <div className="composer-dock">{composerElement}</div>
+                <div className="composer-dock">
+                  {pendingApprovalList.length > 0 && (
+                    <div className="inline-approval-dock" aria-label="Pending approvals">
+                      {pendingApprovalList.slice(0, 3).map((a) => (
+                        <div key={a.id} className="inline-approval-row">
+                          <span style={{ flex: 1, minWidth: 0 }}>
+                            <strong>{a.summary}</strong>{" "}
+                            <span className="muted">({a.proposed_by})</span>
+                          </span>
+                          <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className="btn btn--primary"
+                              style={{ padding: "3px 10px", fontSize: "0.78rem" }}
+                              onClick={() =>
+                                void handleInlineApproval(a.id, "approved").then(refreshApprovals)
+                              }
+                            >
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ padding: "3px 10px", fontSize: "0.78rem" }}
+                              onClick={() =>
+                                void handleInlineApproval(a.id, "rejected").then(refreshApprovals)
+                              }
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {composerElement}
+                </div>
               </>
             )}
           </main>
@@ -1787,7 +1862,11 @@ export function App() {
 
         {tab !== "chat" && (
           <main className="content-view">
-            <div className="content-view__inner">
+            <div
+              className={`content-view__inner ${
+                tab === "graph" || tab === "agents" ? "content-view__inner--wide" : ""
+              }`}
+            >
               {tab === "graph" && (
               <IntentionGraphView
                 nodes={nodes}
@@ -1840,6 +1919,10 @@ export function App() {
               />
             )}
 
+            {tab === "agents" && <AgentArchitectureView />}
+
+            {tab === "workspace" && <WorkspaceHubView projectId={projectId} />}
+
             {tab === "notes" && (
               <NotesDiscoveryView
                 notes={notes}
@@ -1851,116 +1934,26 @@ export function App() {
                 onDiscover={async (topic) => {
                   setMatches(await api.discover(topic));
                 }}
+                onCreateNote={async (title, content, category, tags) => {
+                  await api.createNote({
+                    title,
+                    content,
+                    category,
+                    tags,
+                    project_id: projectId || null,
+                  });
+                  await refreshNotes();
+                }}
+                onDailyNote={async () => {
+                  const detail = await api.dailyNote(projectId || undefined);
+                  await refreshNotes();
+                  if (typeof detail.name === "string" && typeof detail.content === "string") {
+                    setSelectedNote({ name: detail.name, content: detail.content });
+                  }
+                }}
               />
             )}
 
-            {tab === "approvals" && (
-              <section aria-label="Approvals, Audit, and Permissions">
-                <div className="section-header">
-                  <h2 className="section-title">Approvals, Audit &amp; Scopes</h2>
-                  <button type="button" className="btn" onClick={() => void handleTogglePause()}>
-                    {health?.automation_paused ? (
-                      <>
-                        <PlayCircle size={15} aria-hidden="true" /> Resume Automation
-                      </>
-                    ) : (
-                      <>
-                        <PauseCircle size={15} aria-hidden="true" /> Pause Automation
-                      </>
-                    )}
-                  </button>
-                </div>
-
-                <div className="section-block">
-                  <h3>Pending &amp; Recent Approvals</h3>
-                  {approvals.length === 0 ? (
-                    <p className="muted">No approval items.</p>
-                  ) : (
-                    approvals.map((a) => (
-                      <div key={a.id} className="row" style={{ justifyContent: "space-between", padding: "0.45rem 0" }}>
-                        <div>
-                          <strong>{a.summary}</strong>
-                          <div className="muted">
-                            {a.proposed_by} · {a.status}
-                          </div>
-                        </div>
-                        {a.status === "pending" && (
-                          <div className="row">
-                            <button
-                              type="button"
-                              className="btn btn--primary"
-                              onClick={() => void handleInlineApproval(a.id, "approved").then(refreshApprovals)}
-                            >
-                              Approve
-                            </button>
-                            <button
-                              type="button"
-                              className="btn"
-                              onClick={() => void handleInlineApproval(a.id, "rejected").then(refreshApprovals)}
-                            >
-                              Reject
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    ))
-                  )}
-                </div>
-
-                <div className="section-block">
-                  <h3>Permission Scopes</h3>
-                  <form
-                    className="row"
-                    style={{ marginBottom: "0.75rem" }}
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      if (!newScopeValue.trim()) return;
-                      void api.grantPermission(newScopeType, newScopeValue.trim()).then(() => {
-                        setNewScopeValue("");
-                        void refreshApprovals();
-                      });
-                    }}
-                  >
-                    <select
-                      className="select"
-                      value={newScopeType}
-                      onChange={(e) => setNewScopeType(e.target.value)}
-                    >
-                      <option value="watch_dir">watch_dir</option>
-                      <option value="browser_profile">browser_profile</option>
-                      <option value="app_workspace">app_workspace</option>
-                    </select>
-                    <input
-                      className="input"
-                      placeholder="/home/user/projects"
-                      value={newScopeValue}
-                      onChange={(e) => setNewScopeValue(e.target.value)}
-                    />
-                    <button type="submit" className="btn btn--primary">
-                      Grant
-                    </button>
-                  </form>
-                  {permissions.map((p) => (
-                    <div key={p.id} className="muted" style={{ padding: "0.2rem 0" }}>
-                      {p.scope_type}: <code>{p.scope_value}</code>
-                    </div>
-                  ))}
-                </div>
-
-                <div className="section-block">
-                  <h3>Recent Execution Audit Log</h3>
-                  {activityFeed.audit.length === 0 ? (
-                    <p className="muted">No executions logged yet.</p>
-                  ) : (
-                    activityFeed.audit.map((a) => (
-                      <div key={a.id} className="muted" style={{ padding: "0.2rem 0" }}>
-                        <strong>{a.action_type}</strong> {a.target} — {a.detail}
-                      </div>
-                    ))
-                  )}
-                </div>
-              </section>
-            )}
             </div>
           </main>
         )}

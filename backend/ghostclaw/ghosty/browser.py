@@ -743,3 +743,30 @@ class BrowserController:
             summary=f"Closed tab ({len(remaining)} remaining).",
             url=self._page.url if self._page else "",
         )
+
+    async def close_all_tabs(self) -> BrowserActionResult:
+        """Close all open tabs in the attached browser context."""
+        await self.ensure_connected(allow_launch=False)
+        pages = [p for p in self._context.pages if not p.is_closed()]
+        if not pages:
+            return BrowserActionResult(
+                ok=False,
+                verified=False,
+                action="close_all_tabs",
+                summary="No open tabs to close.",
+            )
+        closed = 0
+        for page in pages:
+            try:
+                await page.close()
+                closed += 1
+            except Exception:  # noqa: BLE001
+                continue
+        remaining = [p for p in self._context.pages if not p.is_closed()]
+        self._page = remaining[-1] if remaining else None
+        return BrowserActionResult(
+            ok=closed > 0,
+            verified=len(remaining) == 0,
+            action="close_all_tabs",
+            summary=f"Closed {closed} tab(s) ({len(remaining)} remaining).",
+        )

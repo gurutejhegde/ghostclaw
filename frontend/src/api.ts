@@ -189,6 +189,93 @@ export const api = {
   resumeAutomation: () =>
     request<{ automation_paused: boolean }>("/automation/resume", { method: "POST" }),
   activity: () => request<ActivityFeed>("/activity"),
+  architectureGraph: () => request<Record<string, unknown>>("/architecture/graph"),
+  listWindows: () =>
+    request<{
+      capabilities: Record<string, unknown>;
+      windows: Array<Record<string, unknown>>;
+    }>("/platform/windows"),
+  windowAction: (
+    action: "focus" | "minimize" | "maximize" | "restore" | "close" | "resize_move",
+    target: string,
+    confirmed = false
+  ) =>
+    request<Record<string, unknown>>("/platform/window-action", {
+      method: "POST",
+      body: JSON.stringify({ action, target, confirmed }),
+    }),
+  scanDirectory: (path: string, projectId?: string) =>
+    request<Record<string, unknown>>("/directories/scan", {
+      method: "POST",
+      body: JSON.stringify({ path, project_id: projectId || null, ingest_to_graph: true }),
+    }),
+  scanDefaultDirectories: (projectId?: string) => {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+    return request<Record<string, unknown>>(`/directories/scan-defaults${qs}`, {
+      method: "POST",
+    });
+  },
+  defaultDirectories: () => request<{ roots: string[] }>("/directories/defaults"),
+  listDirectoryScans: () => request<Array<Record<string, unknown>>>("/directories/scans"),
+  askDirectory: (path: string, question: string, projectId?: string) =>
+    request<{ answer: string; scan_id: string; file_count: number }>("/directories/ask", {
+      method: "POST",
+      body: JSON.stringify({ path, question, project_id: projectId || null }),
+    }),
+  createNote: (payload: {
+    title: string;
+    content: string;
+    category?: string;
+    tags?: string[];
+    project_id?: string | null;
+    pinned?: boolean;
+  }) =>
+    request<Record<string, unknown>>("/notes", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  dailyNote: (projectId?: string) => {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+    return request<Record<string, unknown>>(`/notes/daily${qs}`, { method: "POST" });
+  },
+  pinNote: (filename: string, pinned: boolean) =>
+    request<{ updated: boolean; pinned: boolean }>(
+      `/notes/${encodeURIComponent(filename)}/pin`,
+      { method: "PATCH", body: JSON.stringify({ pinned }) }
+    ),
+  createRoutine: (payload: {
+    name: string;
+    category: string;
+    tasks: string[];
+    project_id?: string | null;
+  }) =>
+    request<Record<string, unknown>>("/routines", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  completeRoutine: (routineId: string, completedTasks: string[]) =>
+    request<Record<string, unknown>>(
+      `/routines/${encodeURIComponent(routineId)}/complete`,
+      { method: "POST", body: JSON.stringify({ completed_tasks: completedTasks }) }
+    ),
+  createReminder: (payload: { title: string; due_at: string; timezone: string }) =>
+    request<Record<string, unknown>>("/reminders", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  dailyOverview: (projectId?: string) => {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+    return request<Record<string, unknown>>(`/daily-overview${qs}`);
+  },
+  listRecoveryRuns: () => request<Array<Record<string, unknown>>>("/recovery/runs"),
+  resumeRecoveryRun: (runId: string) =>
+    request<Record<string, unknown>>(`/recovery/runs/${encodeURIComponent(runId)}/resume`, {
+      method: "POST",
+    }),
+  dismissRecoveryRun: (runId: string) =>
+    request<{ dismissed: boolean }>(`/recovery/runs/${encodeURIComponent(runId)}/dismiss`, {
+      method: "POST",
+    }),
   voiceVoices: () => request<{ name?: string; id?: string; label?: string }[]>("/voice/voices"),
   voiceWsUrl: (
     projectId: string | undefined,

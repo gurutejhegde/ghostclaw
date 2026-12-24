@@ -1,6 +1,7 @@
-import { useState } from "react";
-import { ThumbsDown, ThumbsUp } from "lucide-react";
+import { useEffect, useState } from "react";
+import { RotateCcw, ThumbsDown, ThumbsUp, X } from "lucide-react";
 
+import { api } from "../api";
 import { EpistemicBadge } from "./EpistemicBadge";
 import type { RecoveryResponse, WeeklyReviewReport } from "../types";
 
@@ -19,6 +20,20 @@ export function RecoveryPpiView({
   const [minutes, setMinutes] = useState(30);
   const [summary, setSummary] = useState("");
   const [logging, setLogging] = useState(false);
+  const [runs, setRuns] = useState<Array<Record<string, any>>>([]);
+  const [runErr, setRunErr] = useState<string | null>(null);
+
+  async function refreshRuns() {
+    try {
+      setRuns(await api.listRecoveryRuns());
+    } catch {
+      // non-fatal
+    }
+  }
+
+  useEffect(() => {
+    void refreshRuns();
+  }, []);
 
   async function handleLogSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -65,6 +80,67 @@ export function RecoveryPpiView({
           </div>
         )}
       </div>
+
+      {runs.length > 0 && (
+        <div className="section-block">
+          <h3 style={{ margin: "0 0 0.5rem", fontSize: "1rem" }}>Workflow Recovery Ledger</h3>
+          {runErr && <div className="error-bar">{runErr}</div>}
+          {runs.map((run) => (
+            <div
+              key={run.id}
+              className="row"
+              style={{
+                justifyContent: "space-between",
+                padding: "0.45rem 0",
+                borderBottom: "1px solid var(--border)",
+              }}
+            >
+              <div>
+                <strong>{run.title}</strong>{" "}
+                <span className="muted">
+                  ({run.status} · {run.is_idempotent ? "safe retry" : "non-idempotent"} · retries{" "}
+                  {run.retry_count}/{run.max_retries})
+                </span>
+                {run.failure_reason && (
+                  <div className="muted" style={{ fontSize: "0.8rem" }}>
+                    Reason: {run.failure_reason}
+                  </div>
+                )}
+              </div>
+              {run.status === "failed" && (
+                <div className="row">
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!run.is_idempotent}
+                    onClick={async () => {
+                      setRunErr(null);
+                      try {
+                        await api.resumeRecoveryRun(run.id);
+                        await refreshRuns();
+                      } catch (err) {
+                        setRunErr(err instanceof Error ? err.message : "Resume blocked");
+                      }
+                    }}
+                  >
+                    <RotateCcw size={13} aria-hidden="true" /> Resume
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={async () => {
+                      await api.dismissRecoveryRun(run.id);
+                      await refreshRuns();
+                    }}
+                  >
+                    <X size={13} aria-hidden="true" /> Dismiss
+                  </button>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
 
       {review && (
         <>

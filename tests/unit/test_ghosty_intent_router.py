@@ -227,3 +227,32 @@ async def test_youtube_video_matches_creator_with_filler_words() -> None:
     assert res.ok is True
     assert res.verified is True
     assert "Bro Code" in res.summary
+
+
+def test_youtube_context_memory_and_pronoun_search_resolution() -> None:
+    router = HybridIntentRouter()
+
+    # 1. Trailing '?' stripped + active site YouTube routes "search for Dune Trailer?" to YouTube
+    d1 = router.route("Can you please search for Dune Trailer?", active_site="youtube")
+    assert d1.selected.route == "fast"
+    assert d1.selected.intent == "browser.search_youtube"
+    assert d1.selected.parameters["query"] == "Dune Trailer"
+
+    # 2. "search it in the YouTube?" resolves "it" from last_search_query
+    d2 = router.route(
+        "Can you please search it in the YouTube?",
+        last_search_query="Dune Trailer",
+    )
+    assert d2.selected.route == "fast"
+    assert d2.selected.intent == "browser.search_youtube"
+    assert d2.selected.parameters["query"] == "Dune Trailer"
+
+    # 3. "search the dual trailer in the YouTube." strips "in the YouTube" cleanly
+    d3 = router.route("Can you please search the dual trailer in the YouTube.")
+    assert d3.selected.route == "fast"
+    assert d3.selected.intent == "browser.search_youtube"
+    assert d3.selected.parameters["query"] == "the dual trailer"
+
+    # 4. Without last_search_query, "search it in the YouTube?" does NOT search Google literally
+    d4 = router.route("Can you please search it in the YouTube?")
+    assert d4.selected.intent != "browser.search_google"

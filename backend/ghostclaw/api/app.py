@@ -26,7 +26,7 @@ from ghostclaw import __version__
 from ghostclaw.agents.memory_agent import MemoryAgent
 from ghostclaw.agents.orchestrator import CentralOrchestrator, OrchestratorResponse
 from ghostclaw.config import Settings, get_settings
-from ghostclaw.execution.manifest import CommandManifest, NotesManager
+from ghostclaw.execution.manifest import CommandManifest
 from ghostclaw.llm import LLMClient, build_llm_client
 from ghostclaw.llm.base import (
     LLMProviderError,
@@ -640,22 +640,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return await st.store.list_audit_logs(limit=limit)
 
     @app.get("/notes")
-    async def list_notes(req: Request) -> list[dict[str, str]]:
+    async def list_notes(
+        req: Request,
+        q: str | None = None,
+        category: str | None = None,
+        tag: str | None = None,
+        project_id: str | None = None,
+        pinned_only: bool = False,
+    ) -> list[dict[str, Any]]:
         st = _state(req)
-        mgr = NotesManager(st.settings.notes_dir)
-        return [{"name": p.name, "path": str(p)} for p in mgr.list_notes()]
+        from ghostclaw.notes_service import NotesKnowledgeService
+
+        svc = NotesKnowledgeService(notes_dir=st.settings.notes_dir, store=st.store)
+        return await svc.list_notes(
+            q=q, category=category, tag=tag, project_id=project_id, pinned_only=pinned_only
+        )
 
     @app.get("/notes/{filename}")
-    async def read_note(filename: str, req: Request) -> dict[str, str]:
+    async def read_note(filename: str, req: Request) -> dict[str, Any]:
         st = _state(req)
-        mgr = NotesManager(st.settings.notes_dir)
+        from ghostclaw.notes_service import NotesKnowledgeService
+
+        svc = NotesKnowledgeService(notes_dir=st.settings.notes_dir, store=st.store)
         try:
-            safe_path = mgr._safe_note_path(filename)
+            return await svc.get_note_detail(filename)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
-        if not safe_path.is_file():
-            raise HTTPException(status_code=404, detail="Note not found")
-        return {"name": safe_path.name, "content": safe_path.read_text(encoding="utf-8")}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/commands")
     async def list_commands(req: Request) -> dict[str, dict[str, object]]:
@@ -1050,6 +1062,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             start_new_session=True,
         )
         return {"ok": True, "summary": "Launched floating Ghosty desktop window."}
+
+    from ghostclaw.api.enhanced_routes import router as enhanced_router
+
+    app.include_router(enhanced_router)
 
     if dist_dir.is_dir():
         app.mount("/", StaticFiles(directory=dist_dir, html=True), name="frontend")

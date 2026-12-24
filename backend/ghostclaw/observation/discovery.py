@@ -57,29 +57,57 @@ class LocalResourceDiscovery:
         seen_keys: set[str] = set()
         terms = self._keywords(topic)
 
-        # 1. Search previously observed/confirmed nodes & extracted concepts across projects
+        # 1. Search previously observed/confirmed nodes & extracted concepts across ALL projects
         if terms:
             nodes = await self.memory.store.search(
-                " ".join(terms[:8]), limit=limit, match_any=True
+                " ".join(terms[:8]), project_id=None, limit=limit, match_any=True
             )
             for node in nodes:
                 key = f"node:{node.id}"
                 if key in seen_keys:
                     continue
                 seen_keys.add(key)
-                location = str(node.metadata.get("path") or node.project_id or node.id)
+                proj_label = node.project_id or "global"
+                location = str(node.metadata.get("path") or f"project:{proj_label}")
                 matches.append(
                     LocalMatch(
                         source_type="intention_graph",
                         title=node.title,
                         location=location,
                         reason=(
-                            f"Matched indexed {node.node_type.value} "
+                            f"Matched {node.node_type.value} in project '{proj_label}' "
                             f"({node.epistemic_status.value})"
                         ),
                         epistemic_status=EpistemicStatus.HYPOTHESIS,
                     )
                 )
+                # Surface 1-hop related nodes from other projects/files
+                if len(matches) < limit:
+                    try:
+                        neighbors, _edges = await self.memory.store.get_neighbors(
+                            node.id, hops=1, project_id=None
+                        )
+                    except Exception:  # noqa: BLE001
+                        neighbors = []
+                    for nb in neighbors[:2]:
+                        nb_key = f"node:{nb.id}"
+                        if nb_key in seen_keys:
+                            continue
+                        seen_keys.add(nb_key)
+                        nb_proj = nb.project_id or "global"
+                        nb_loc = str(nb.metadata.get("path") or f"project:{nb_proj}")
+                        matches.append(
+                            LocalMatch(
+                                source_type="related_memory",
+                                title=nb.title,
+                                location=nb_loc,
+                                reason=(
+                                    f"Connected to '{node.title}' "
+                                    f"(project '{nb_proj}', {nb.epistemic_status.value})"
+                                ),
+                                epistemic_status=EpistemicStatus.HYPOTHESIS,
+                            )
+                        )
 
         # 2. Check explicitly permitted app_workspace directories
         workspace_grants = await self.permissions.list_grants(

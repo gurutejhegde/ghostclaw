@@ -178,6 +178,103 @@ CREATE TABLE IF NOT EXISTS conversation_messages (
 
 CREATE INDEX IF NOT EXISTS idx_conv_messages_conv
     ON conversation_messages(conversation_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS directory_scans (
+    id TEXT PRIMARY KEY,
+    root_path TEXT NOT NULL,
+    project_id TEXT,
+    status TEXT NOT NULL DEFAULT 'completed',
+    file_count INTEGER NOT NULL DEFAULT 0,
+    dir_count INTEGER NOT NULL DEFAULT 0,
+    duplicate_groups INTEGER NOT NULL DEFAULT 0,
+    relationship_count INTEGER NOT NULL DEFAULT 0,
+    summary_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_directory_scans_root ON directory_scans(root_path, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS workflow_runs (
+    id TEXT PRIMARY KEY,
+    workflow_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    project_id TEXT,
+    status TEXT NOT NULL DEFAULT 'running',
+    owner_agent TEXT NOT NULL DEFAULT 'orchestrator',
+    last_completed_step TEXT NOT NULL DEFAULT '',
+    completed_steps_json TEXT NOT NULL DEFAULT '[]',
+    pending_steps_json TEXT NOT NULL DEFAULT '[]',
+    failure_reason TEXT NOT NULL DEFAULT '',
+    is_idempotent INTEGER NOT NULL DEFAULT 1,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    max_retries INTEGER NOT NULL DEFAULT 2,
+    context_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON workflow_runs(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS note_meta (
+    filename TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'quick',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    project_id TEXT,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    is_daily INTEGER NOT NULL DEFAULT 0,
+    linked_files_json TEXT NOT NULL DEFAULT '[]',
+    linked_notes_json TEXT NOT NULL DEFAULT '[]',
+    action_items_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_note_meta_proj ON note_meta(project_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS routines (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'custom',
+    tasks_json TEXT NOT NULL DEFAULT '[]',
+    time_preference TEXT NOT NULL DEFAULT '',
+    recurrence TEXT NOT NULL DEFAULT 'daily',
+    priority TEXT NOT NULL DEFAULT 'medium',
+    estimated_minutes INTEGER NOT NULL DEFAULT 30,
+    notes TEXT NOT NULL DEFAULT '',
+    paused INTEGER NOT NULL DEFAULT 0,
+    project_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS routine_completions (
+    id TEXT PRIMARY KEY,
+    routine_id TEXT NOT NULL,
+    completed_date TEXT NOT NULL,
+    completed_tasks_json TEXT NOT NULL DEFAULT '[]',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (routine_id) REFERENCES routines(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_routine_comp_date
+    ON routine_completions(completed_date DESC, routine_id);
+
+CREATE TABLE IF NOT EXISTS reminders (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    due_at TEXT NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    recurrence TEXT NOT NULL DEFAULT 'once',
+    linked_routine_id TEXT,
+    linked_task TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_fired_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(enabled, due_at ASC);
 """
 
 

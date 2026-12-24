@@ -29,6 +29,7 @@ Available browser commands (preferred when working in a browser):
 - list_tabs
 - switch_tab 1
 - close_tab
+- close_all_tabs
 
 Available music commands (Metrolist MCP):
 - music_play "song or artist"
@@ -41,6 +42,11 @@ Available music commands (Metrolist MCP):
 
 Available interaction & desktop commands:
 - open "chrome" | "firefox" | "calculator" | "code" | "nautilus" | "vlc" | "obsidian" | "metrolist"
+- close_app "chrome" | "firefox" | "calculator" | "code" | "nautilus" | "vlc" | "metrolist"
+- minimize_window "window or app"
+- maximize_window "window or app"
+- restore_window "window or app"
+- focus_window "window or app"
 - click "Button or link label"
 - type "text to type"
 - press ctrl+t | ctrl+w | ctrl+tab | ctrl+shift+tab | ctrl+r | alt+left | alt+right | Return

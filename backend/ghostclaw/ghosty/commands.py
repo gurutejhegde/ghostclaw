@@ -22,10 +22,16 @@ VERBS = {
     "press",
     "wait",
     "open",
+    "close_app",
     "open_tab",
     "list_tabs",
     "switch_tab",
     "close_tab",
+    "close_all_tabs",
+    "minimize_window",
+    "maximize_window",
+    "restore_window",
+    "focus_window",
     "navigate",
     "search_google",
     "search_youtube",
@@ -59,8 +65,9 @@ VERB_ALIASES = {
 }
 
 MUTATING_VERBS = {
-    "click", "double", "drag", "type", "press", "scroll", "open",
-    "open_tab", "switch_tab", "close_tab", "navigate", "search_google",
+    "click", "double", "drag", "type", "press", "scroll", "open", "close_app",
+    "open_tab", "switch_tab", "close_tab", "close_all_tabs", "navigate", "search_google",
+    "minimize_window", "maximize_window", "restore_window", "focus_window",
     "search_youtube", "open_video", "back", "forward",
     "music_play", "music_playlist", "music_pause", "music_resume",
     "music_next", "music_prev", "music_stop",
@@ -187,8 +194,13 @@ def parse_command_line(line: str) -> GhostyCommand | None:
             return GhostyCommand("press", {"combo": rest[0].lower()}, cleaned)
         if verb == "wait" and rest:
             return GhostyCommand("wait", {"ms": max(0, int(rest[0]))}, cleaned)
-        if verb in {"open_tab", "list_tabs", "close_tab", "back", "forward"}:
+        if verb in {"open_tab", "list_tabs", "close_tab", "close_all_tabs", "back", "forward"}:
             return GhostyCommand(verb, {}, cleaned)
+        if verb in {
+            "minimize_window", "maximize_window", "restore_window", "focus_window"
+        } and rest:
+            target = " ".join(rest)[:MAX_OPEN_CHARS]
+            return GhostyCommand(verb, {"target": target}, cleaned)
         if verb in {
             "music_pause",
             "music_resume",
@@ -209,9 +221,9 @@ def parse_command_line(line: str) -> GhostyCommand | None:
             return GhostyCommand(verb, {"title": " ".join(rest)}, cleaned)
         if verb == "navigate" and rest:
             return GhostyCommand(verb, {"url": rest[0]}, cleaned)
-        if verb in {"open", "say", "done"} and rest:
-            val = " ".join(rest)[:MAX_OPEN_CHARS if verb == "open" else 300]
-            key = "target" if verb == "open" else "text"
+        if verb in {"open", "close_app", "say", "done"} and rest:
+            val = " ".join(rest)[:MAX_OPEN_CHARS if verb in {"open", "close_app"} else 300]
+            key = "target" if verb in {"open", "close_app"} else "text"
             return GhostyCommand(verb, {key: val}, cleaned)
     except ValueError:
         return None

@@ -119,6 +119,8 @@ class GhostySessionService:
         self.change_gate = ChangeGate()
         self.last_command: GhostyCommand | None = None
         self.last_scroll_dy: int | None = None
+        self.last_search_query: str | None = None
+        self.last_active_site: str | None = None
         self.last_summary: str = "Ghosty is idle."
         self.last_error: str | None = None
         self.pending_instruction: str | None = None
@@ -607,12 +609,19 @@ class GhostySessionService:
             cmd = parse_command_line(instruction)
             needed_ctx = ContextLevel.L1_ACTIVE_TAB
         else:
+            active_site = (
+                "youtube"
+                if "youtube.com" in (self.screen_context.browser_url or "").lower()
+                else self.last_active_site
+            )
             decision = self.router.route(
                 instruction,
                 mode=self.mode,
                 last_scroll_dy=self.last_scroll_dy,
                 has_active_tabs=self.browser.is_connected,
                 has_last_video_context=bool(self.screen_context.youtube_videos),
+                active_site=active_site,
+                last_search_query=self.last_search_query,
             )
             self.last_route = decision
             needed_ctx = decision.selected.context_level
@@ -759,6 +768,20 @@ class GhostySessionService:
         # verdict.decision == "allow"
         if cmd.verb == "scroll":
             self.last_scroll_dy = int(cmd.args.get("dy", 0))  # type: ignore[arg-type]
+        elif cmd.verb in {"search_google", "search_youtube"}:
+            q_val = str(cmd.args.get("query", "")).strip()
+            if q_val:
+                self.last_search_query = q_val
+            if cmd.verb == "search_youtube":
+                self.last_active_site = "youtube"
+            elif cmd.verb == "search_google":
+                self.last_active_site = "google"
+        elif cmd.verb == "navigate":
+            url_low = str(cmd.args.get("url", "")).lower()
+            if "youtube.com" in url_low:
+                self.last_active_site = "youtube"
+            elif "google.com" in url_low:
+                self.last_active_site = "google"
         self.last_command = cmd
 
         verified = False
@@ -845,6 +868,33 @@ class GhostySessionService:
             msg, ok = self._launch_metrolist()
             return msg, ok, ok
 
+        if cmd.verb == "close_app":
+            from ghostclaw.platform import get_platform_controller
+
+            app_name = str(cmd.args.get("target", "")).strip()
+            res = get_platform_controller().close_app(app_name)
+            return res.message, res.ok, res.ok
+
+        if cmd.verb in {
+            "minimize_window",
+            "maximize_window",
+            "restore_window",
+            "focus_window",
+        }:
+            from ghostclaw.platform import get_platform_controller
+
+            target = str(cmd.args.get("target", "")).strip()
+            ctrl = get_platform_controller()
+            if cmd.verb == "minimize_window":
+                wres = ctrl.minimize_window(target)
+            elif cmd.verb == "maximize_window":
+                wres = ctrl.maximize_window(target)
+            elif cmd.verb == "restore_window":
+                wres = ctrl.restore_window(target)
+            else:
+                wres = ctrl.focus_window(target)
+            return wres.message, wres.ok, wres.ok
+
         if cmd.verb.startswith("music_"):
             action_map = {
                 "music_play": "play",
@@ -872,6 +922,7 @@ class GhostySessionService:
             "list_tabs",
             "switch_tab",
             "close_tab",
+            "close_all_tabs",
             "navigate",
             "search_google",
             "search_youtube",
@@ -903,10 +954,15 @@ class GhostySessionService:
                 if cmd.verb == "close_tab":
                     res = await self.browser.close_tab()
                     return res.summary, res.verified, res.ok
+                if cmd.verb == "close_all_tabs":
+                    res = await self.browser.close_all_tabs()
+                    return res.summary, res.verified, res.ok
                 if cmd.verb == "navigate":
                     res = await self.browser.navigate(str(cmd.args.get("url", "")))
                     return res.summary, res.verified, res.ok
                 if cmd.verb == "search_google":
+                    if cmd.args.get("new_tab"):
+                        await self.browser.new_tab()
                     res = await self.browser.search_google(str(cmd.args.get("query", "")))
                     return res.summary, res.verified, res.ok
                 if cmd.verb == "search_youtube":

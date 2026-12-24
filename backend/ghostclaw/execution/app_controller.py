@@ -179,13 +179,25 @@ class AppController:
             safe_path = ensure_within_allowed_dirs(Path(stripped), allowed_dirs or [])
             resolved_target = str(safe_path)
 
-        xdg = shutil.which("xdg-open") or "xdg-open"
-        cmd = [xdg, resolved_target]
         if dry_run:
             return ControlResult(
-                ok=True, command=cmd, message=f"[dry-run] Would open {resolved_target}"
+                ok=True, command=["startfile", resolved_target],
+                message=f"[dry-run] Would open {resolved_target}",
             )
 
+        import sys
+
+        if sys.platform == "win32":
+            import os
+
+            os.startfile(resolved_target)  # type: ignore[attr-defined]
+            return ControlResult(
+                ok=True, command=["startfile", resolved_target],
+                message=f"Opened {resolved_target}.",
+            )
+
+        xdg = shutil.which("xdg-open") or "xdg-open"
+        cmd = [xdg, resolved_target]
         subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,

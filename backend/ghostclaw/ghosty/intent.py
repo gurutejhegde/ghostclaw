@@ -78,16 +78,29 @@ class IntentFrame(BaseModel):
             return GhostyCommand("list_tabs", {}, "list_tabs")
         if self.verb == "close_tab":
             return GhostyCommand("close_tab", {}, "close_tab")
+        if self.verb == "close_all_tabs":
+            return GhostyCommand("close_all_tabs", {}, "close_all_tabs")
+        if self.verb in {
+            "minimize_window", "maximize_window", "restore_window", "focus_window"
+        } and args.get("target"):
+            t = str(args["target"])
+            return GhostyCommand(self.verb, {"target": t}, f'{self.verb} "{t}"')
         if self.verb == "switch_tab" and "index" in args:
             return GhostyCommand(
                 "switch_tab", {"index": int(args["index"])}, f"switch_tab {args['index']}"
             )
         if self.verb == "search_google" and args.get("query"):
             q = str(args["query"])
-            return GhostyCommand("search_google", {"query": q}, f'search_google "{q}"')
+            out_args: dict[str, Any] = {"query": q}
+            if args.get("new_tab"):
+                out_args["new_tab"] = True
+            return GhostyCommand("search_google", out_args, f'search_google "{q}"')
         if self.verb == "search_youtube" and args.get("query"):
             q = str(args["query"])
-            return GhostyCommand("search_youtube", {"query": q}, f'search_youtube "{q}"')
+            out_args = {"query": q}
+            if args.get("new_tab"):
+                out_args["new_tab"] = True
+            return GhostyCommand("search_youtube", out_args, f'search_youtube "{q}"')
         if self.verb == "open_video" and args.get("title"):
             t = str(args["title"])
             return GhostyCommand("open_video", {"title": t}, f'open_video "{t}"')
@@ -106,6 +119,9 @@ class IntentFrame(BaseModel):
         if self.verb == "open" and args.get("target"):
             t = str(args["target"])
             return GhostyCommand("open", {"target": t}, f'open "{t}"')
+        if self.verb == "close_app" and args.get("target"):
+            t = str(args["target"])
+            return GhostyCommand("close_app", {"target": t}, f'close_app "{t}"')
         if self.verb == "press" and args.get("combo"):
             c = str(args["combo"])
             return GhostyCommand("press", {"combo": c}, f"press {c}")
@@ -132,8 +148,8 @@ class RoutingDecision(BaseModel):
 # --- Exact / bounded pattern definitions (candidate generators only) ---
 
 _POLITE_RE = re.compile(
-    r"^(?:hey\s+ghosty[,\s]+|ghosty[,\s]+|please\s+|can\s+you\s+|could\s+you\s+|"
-    r"would\s+you\s+|just\s+)+",
+    r"^(?:hey\s+ghosty[,\s]+|ghosty[,\s]+|i\s+mean[,\s]+|please\s+|can\s+you\s+|"
+    r"could\s+you\s+|would\s+you\s+|just\s+)+",
     re.I,
 )
 _SUFFIX_RE = re.compile(r"\s+please[.!]*$", re.I)
@@ -196,6 +212,8 @@ _EXACT_SHORTCUTS: dict[str, tuple[str, str, dict[str, Any], ContextLevel]] = {
     ),
     "close tab": ("browser.close_tab", "close_tab", {}, ContextLevel.L1_ACTIVE_TAB),
     "close this tab": ("browser.close_tab", "close_tab", {}, ContextLevel.L1_ACTIVE_TAB),
+    "close all tabs": ("browser.close_all_tabs", "close_all_tabs", {}, ContextLevel.L1_ACTIVE_TAB),
+    "close every tab": ("browser.close_all_tabs", "close_all_tabs", {}, ContextLevel.L1_ACTIVE_TAB),
     "list tabs": ("browser.list_tabs", "list_tabs", {}, ContextLevel.L2_DOM_UI),
     "show tabs": ("browser.list_tabs", "list_tabs", {}, ContextLevel.L2_DOM_UI),
     "go back": ("browser.back", "back", {}, ContextLevel.L1_ACTIVE_TAB),
@@ -257,11 +275,31 @@ _EXACT_SHORTCUTS: dict[str, tuple[str, str, dict[str, Any], ContextLevel]] = {
 }
 
 _SCROLL_RE = re.compile(r"^scroll\s+(up|down)(?:\s+(\d+)\s*(pages?|notches?|lines?)?)?$", re.I)
-_SEARCH_YT_SIMPLE_RE = re.compile(r"^search\s+youtube\s+(?:for\s+)?(.+)$", re.I)
+_SEARCH_YT_PREFIX_RE = re.compile(
+    r"^search\s+(?:in\s+|on\s+)?(?:the\s+)?youtube\s+(?:for\s+)?(.+)$",
+    re.I,
+)
+_SEARCH_YT_SUFFIX_RE = re.compile(
+    r"^search\s+(?:for\s+)?(.+?)\s+(?:in|on)\s+(?:the\s+)?youtube$",
+    re.I,
+)
+_PRONOUN_QUERY_RE = re.compile(
+    r"^(?:it|that|this|same thing|the same thing|that one)$", re.I
+)
+_IN_NEW_TAB_SUFFIX_RE = re.compile(
+    r"\s+(?:in|on)\s+(?:a\s+|an\s+)?(?:new|another|separate|different)\s+tab$",
+    re.I,
+)
 _SEARCH_GOOGLE_SIMPLE_RE = re.compile(
     r"^(?:search(?:\s+(?:google|the\s+web))?\s+(?:for\s+)?|google\s+)(.+)$", re.I
 )
 _OPEN_EXACT_RE = re.compile(r"^open\s+([a-z0-9._:/\- ]+)$", re.I)
+_CLOSE_APP_RE = re.compile(r"^(?:close|quit|exit)\s+(?:the\s+)?([a-z0-9_\- ]+)$", re.I)
+_WIN_ACTION_RE = re.compile(
+    r"^(minimi[sz]e|maximi[sz]e|restore|focus|switch\s+to)"
+    r"\s+(?:the\s+)?([a-z0-9_\- ]+?)(?:\s+window)?$",
+    re.I,
+)
 _PRESS_EXACT_RE = re.compile(r"^(?:press|hit)\s+([a-z0-9_+\-]+)$", re.I)
 _FIND_TEXT_RE = re.compile(r"^find\s+(.+?)\s+on\s+(?:this\s+)?page$", re.I)
 _MUSIC_PLAYLIST_RE = re.compile(
@@ -286,7 +324,7 @@ def normalize_input(text: str) -> str:
     """Normalize polite prefixes, whitespace, and trailing punctuation without losing meaning."""
     s = re.sub(r"\s+", " ", text.strip())
     s = _POLITE_RE.sub("", s)
-    s = _SUFFIX_RE.sub("", s).strip().rstrip(".!")
+    s = _SUFFIX_RE.sub("", s).strip().rstrip(".!?")
     return s
 
 
@@ -306,6 +344,8 @@ class HybridIntentRouter:
         normalized: str,
         *,
         last_scroll_dy: int | None = None,
+        active_site: str | None = None,
+        last_search_query: str | None = None,
     ) -> list[IntentCandidate]:
         """Generate ranked candidate intents without executing anything."""
         candidates: list[IntentCandidate] = []
@@ -482,15 +522,24 @@ class HybridIntentRouter:
                 )
             return candidates
 
-        if m := _SEARCH_YT_SIMPLE_RE.match(normalized):
-            q = m.group(1).strip().strip("\"'")
-            if q:
+        yt_match = _SEARCH_YT_PREFIX_RE.match(normalized) or _SEARCH_YT_SUFFIX_RE.match(normalized)
+        if yt_match:
+            q = yt_match.group(1).strip().strip("\"'")
+            yt_new_tab = bool(_IN_NEW_TAB_SUFFIX_RE.search(q))
+            if yt_new_tab:
+                q = _IN_NEW_TAB_SUFFIX_RE.sub("", q).strip().strip("\"'")
+            if _PRONOUN_QUERY_RE.match(q) and last_search_query:
+                q = last_search_query
+            if q and not _PRONOUN_QUERY_RE.match(q):
+                args_yt: dict[str, Any] = {"query": q}
+                if yt_new_tab:
+                    args_yt["new_tab"] = True
                 candidates.append(
                     IntentCandidate(
                         intent="browser.search_youtube",
                         verb="search_youtube",
-                        args={"query": q},
-                        confidence=0.95,
+                        args=args_yt,
+                        confidence=0.96,
                         evidence="explicit_youtube_search",
                         context_level=ContextLevel.L1_ACTIVE_TAB,
                     )
@@ -498,19 +547,97 @@ class HybridIntentRouter:
             return candidates
 
         if m := _SEARCH_GOOGLE_SIMPLE_RE.match(normalized):
-            q = m.group(1).strip().strip("\"'")
-            if q and not q.lower().startswith("youtube"):
+            raw_q = m.group(1).strip().strip("\"'")
+            # Strip trailing "in/on another/new tab" and ALWAYS open a new tab first
+            in_new_tab = bool(_IN_NEW_TAB_SUFFIX_RE.search(raw_q))
+            if in_new_tab:
+                raw_q = _IN_NEW_TAB_SUFFIX_RE.sub("", raw_q).strip().strip("\"'")
+            if re.search(r"\b(?:in|on)\s+(?:the\s+)?youtube\b", raw_q, re.I):
+                return candidates
+            explicit_google = bool(
+                re.match(r"^(?:search\s+(?:google|the\s+web)|google\s+)", normalized, re.I)
+            )
+            q = (
+                last_search_query
+                if (_PRONOUN_QUERY_RE.match(raw_q) and last_search_query)
+                else raw_q
+            )
+            if q and not _PRONOUN_QUERY_RE.match(q):
+                if in_new_tab:
+                    candidates.append(
+                        IntentCandidate(
+                            intent="browser.search_google_new_tab",
+                            verb="search_google",
+                            args={"query": q, "new_tab": True},
+                            confidence=0.95,
+                            evidence="explicit_search_in_new_tab",
+                            context_level=ContextLevel.L1_ACTIVE_TAB,
+                        )
+                    )
+                elif not explicit_google and active_site == "youtube":
+                    candidates.append(
+                        IntentCandidate(
+                            intent="browser.search_youtube",
+                            verb="search_youtube",
+                            args={"query": q},
+                            confidence=0.94,
+                            evidence="active_site_youtube_search",
+                            context_level=ContextLevel.L1_ACTIVE_TAB,
+                        )
+                    )
+                else:
+                    candidates.append(
+                        IntentCandidate(
+                            intent="browser.search_google",
+                            verb="search_google",
+                            args={"query": q},
+                            confidence=0.93,
+                            evidence="explicit_google_search",
+                            context_level=ContextLevel.L1_ACTIVE_TAB,
+                        )
+                    )
+            return candidates
+
+        if m := _WIN_ACTION_RE.match(normalized):
+            raw_act = m.group(1).lower()
+            target = m.group(2).strip()
+            if target and target.lower() not in {"it", "that", "this", "other one"}:
+                if raw_act.startswith("minim"):
+                    verb = "minimize_window"
+                elif raw_act.startswith("maxim"):
+                    verb = "maximize_window"
+                elif raw_act == "restore":
+                    verb = "restore_window"
+                else:
+                    verb = "focus_window"
                 candidates.append(
                     IntentCandidate(
-                        intent="browser.search_google",
-                        verb="search_google",
-                        args={"query": q},
-                        confidence=0.93,
-                        evidence="explicit_google_search",
-                        context_level=ContextLevel.L1_ACTIVE_TAB,
+                        intent=f"window.{verb}",
+                        verb=verb,
+                        args={"target": target},
+                        confidence=0.94,
+                        evidence=f"explicit_window_action:{verb}",
+                        context_level=ContextLevel.L0_SESSION,
                     )
                 )
-            return candidates
+                return candidates
+
+        if m := _CLOSE_APP_RE.match(normalized):
+            target = m.group(1).strip().lower()
+            if target in _allowed_app_names():
+                resolved = "chrome" if target == "browser" else target
+                candidates.append(
+                    IntentCandidate(
+                        intent="application.close",
+                        verb="close_app",
+                        args={"target": resolved},
+                        confidence=0.95,
+                        evidence=f"allowlisted_close_app:{resolved}",
+                        context_level=ContextLevel.L0_SESSION,
+                        risk="medium",
+                    )
+                )
+                return candidates
 
         if m := _OPEN_EXACT_RE.match(normalized):
             target = m.group(1).strip().strip("\"'")
@@ -574,6 +701,8 @@ class HybridIntentRouter:
         last_scroll_dy: int | None = None,
         has_active_tabs: bool = False,
         has_last_video_context: bool = False,
+        active_site: str | None = None,
+        last_search_query: str | None = None,
     ) -> RoutingDecision:
         """Classify raw input into FAST, LLM, or CLARIFY with full routing evidence."""
         t0 = time.perf_counter()
@@ -739,7 +868,12 @@ class HybridIntentRouter:
             )
 
         # 3. Deterministic candidate generation (no greedy regex hijacking)
-        candidates = self.generate_candidates(normalized, last_scroll_dy=last_scroll_dy)
+        candidates = self.generate_candidates(
+            normalized,
+            last_scroll_dy=last_scroll_dy,
+            active_site=active_site,
+            last_search_query=last_search_query,
+        )
         if candidates and candidates[0].confidence >= 0.90:
             top = candidates[0]
             frame = IntentFrame(
